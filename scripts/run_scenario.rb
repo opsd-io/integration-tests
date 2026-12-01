@@ -40,6 +40,23 @@ abort "Scenario #{scenario_id} does not support #{execution_mode}" unless scenar
 if scenario.fetch("monitoring_persistence")
   read_key = ENV.delete("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY")
   abort "Missing read-only Argo CD deploy key" if read_key.to_s.strip.empty?
+  token = ENV.delete("OPSD_PLATFORM_DNS_TOKEN")
+  tls_hostname = ENV.fetch("OPSD_PLATFORM_TLS_HOSTNAME", "").strip
+  tls_email = ENV.fetch("OPSD_PLATFORM_ACME_EMAIL", "").strip
+  unless tls_hostname.empty? && tls_email.empty?
+    abort "Gateway TLS requires both OPSD_PLATFORM_TLS_HOSTNAME and OPSD_PLATFORM_ACME_EMAIL" if tls_hostname.empty? || tls_email.empty?
+    gateway = scenario.fetch("manifest_overrides").dig("components", "infrastructure", "gateway-api", "values")
+    abort "Gateway TLS requires the private Gateway profile" unless gateway&.dig("private", "enabled") == true
+
+    acme = { "server" => "staging", "email" => tls_email }
+    gateway.fetch("private")["hostname"] = tls_hostname
+    gateway["acme"] = acme
+    scenario["expected_gateway_tls"] = { "hostnames" => { "private" => tls_hostname }, "acme" => acme }
+  end
+  if scenario.fetch("expected_gateway_tls").any?
+    dns_token = token
+    abort "Gateway TLS requires a DigitalOcean DNS token in OPSD_PLATFORM_DNS_TOKEN" if dns_token.to_s.strip.empty?
+  end
 
   gitops_repository = OPSd::PrivateGitOpsRepository.new(
     repository: ENV.fetch("OPSD_GITOPS_REPOSITORY", ""),
@@ -479,7 +496,10 @@ stages.each_with_index do |stage, index|
   assert_external_dns!(rendered, expected: scenario.fetch("expected_external_dns", {}))
   assert_external_secrets!(rendered, expected: scenario.fetch("expected_external_secrets", false))
   if scenario.fetch("monitoring_persistence")
-    assert_platform_validation!(rendered, module_ids: %w[argocd kube-prometheus-stack loki alloy])
+    modules = %w[argocd kube-prometheus-stack loki alloy]
+    modules << "external-secrets" if scenario.fetch("expected_external_secrets")
+    modules << "cert-manager" if scenario.fetch("expected_gateway_tls").any?
+    assert_platform_validation!(rendered, module_ids: modules)
   elsif scenario.fetch("platform_validation", false)
     assert_platform_validation!(rendered)
   end
@@ -516,7 +536,7 @@ if execution_mode == "apply"
   if scenario.fetch("monitoring_persistence")
     OPSd::GitOpsMonitoringScenario.new(
       rendered: final_rendered, manifest_path:, iac_tool:, environment: child_env, opsd:,
-      repository: gitops_repository, read_key:, bastion:
+      repository: gitops_repository, read_key:, bastion:, dns_token:
     ).run
   end
   abort "Unable to clean up the integration environment" unless destroy_with_retries!(child_env, iac_tool, chdir: final_rendered)

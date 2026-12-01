@@ -21,6 +21,8 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     assert_equal ["tofu"], scenario.fetch("iac_tools")
     assert scenario.fetch("platform_validation")
     assert scenario.dig("manifest_overrides", "components", "infrastructure", "bastion", "enabled")
+    assert_equal ["private"], scenario.fetch("expected_gateway_profiles")
+    assert scenario.fetch("expected_external_secrets")
     assert_equal "environments/integration", scenario.dig("manifest_overrides", "gitops_repository", "environment_path")
     assert_equal false, scenario.dig("metadata", "version_upgrade", "kubernetes")
   end

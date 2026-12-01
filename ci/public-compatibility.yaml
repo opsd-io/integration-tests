@@ -123,6 +123,13 @@ scenario_generation:
       manifest_overrides:
         components:
           infrastructure:
+            gateway-api:
+              enabled: true
+              values:
+                private:
+                  enabled: true
+            external-secrets:
+              enabled: true
             bastion:
               enabled: true
               values:

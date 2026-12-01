@@ -64,10 +64,18 @@ stays on the runner for the duration of the checks and cluster cleanup.
 The runner publishes generated GitOps layers to a run-specific branch in a
 private GitHub repository. After Argo CD has read that commit using its
 read-only SSH credential and reconciled the applications produced by the
-render, the runner runs the persistence probes. On failure it reports
-Kubernetes, Argo CD, and DOKS status before teardown. Cleanup removes
-the monitoring volumes, the cluster, and the run branch. The private
-workflow supplies the GitHub and DigitalOcean credentials.
+render, the runner checks that the enabled monitoring claims use bound DOKS
+CSI volumes, the private Gateway has a matching internal LoadBalancer, and
+External Secrets synchronizes a synthetic value through a Kubernetes
+SecretStore. DNS and TLS checks also run when an HTTPS hostname is configured.
+The DNS record must resolve to the test Gateway from the runner. The TLS
+check compares the served certificate with the leaf certificate provisioned
+in the cluster and verifies its hostname and validity dates.
+
+The runner then checks that monitoring data survives pod restarts. On failure
+it reports Kubernetes, Argo CD, and DOKS status before teardown. Cleanup
+removes the test Gateway, monitoring volumes, cluster, and run branch.
+The private workflow supplies the GitHub and DigitalOcean credentials.
 
 ### Run again on a test cluster
 

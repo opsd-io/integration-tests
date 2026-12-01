@@ -155,13 +155,25 @@ module OPSd
 
       monitoring_scenario = lifecycle["monitoring_persistence_scenario"]
       if monitoring_scenario
+        overrides = deep_merge(lifecycle.fetch("manifest_overrides", {}), monitoring_scenario.fetch("manifest_overrides"))
+        infrastructure = overrides.dig("components", "infrastructure") || {}
+        gateway_values = infrastructure.dig("gateway-api", "values") || {}
+        profiles = %w[public private].select { |profile| gateway_values.dig(profile, "enabled") == true }
+        hostnames = profiles.filter_map do |profile|
+          hostname = gateway_values.dig(profile, "hostname")
+          [profile, hostname] unless hostname.to_s.empty?
+        end.to_h
         generated_scenarios << scenario(
           monitoring_scenario.fetch("id"),
           base.merge(
             "required_modules" => base_modules,
             "base_modules" => base_modules,
             "metadata" => { "version_upgrade" => { "kubernetes" => false } },
-            "manifest_overrides" => deep_merge(lifecycle.fetch("manifest_overrides", {}), monitoring_scenario.fetch("manifest_overrides")),
+            "manifest_overrides" => overrides,
+            "expected_gateway_profiles" => profiles,
+            "expected_gateway_tls" => hostnames.empty? ? {} : { "hostnames" => hostnames, "acme" => gateway_values.fetch("acme") },
+            "expected_external_dns" => infrastructure.dig("external-dns", "values") || {},
+            "expected_external_secrets" => infrastructure.dig("external-secrets", "enabled") == true,
             "platform_validation" => true,
             "monitoring_persistence" => true,
             "kubernetes_modules_ref" => monitoring_scenario.fetch("kubernetes_modules_ref"),
