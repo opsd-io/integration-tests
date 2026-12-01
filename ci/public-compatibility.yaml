@@ -117,3 +117,23 @@ scenario_generation:
                 txt_owner_id: opsd-ci-platform
                 token_secret_name: digitalocean-dns
                 policy: upsert-only
+    monitoring_persistence_scenario:
+      id: digitalocean-monitoring-persistence
+      kubernetes_modules_ref: 817c94c6a9e3baa5e7a56f1128ffc6fff4aefe06
+      manifest_overrides:
+        gitops_repository:
+          environment_path: environments/integration
+        layers:
+          monitoring:
+            enabled: true
+            components:
+              kube-prometheus-stack:
+                enabled: true
+                values:
+                  grafana:
+                    admin:
+                      existingSecret: ci-grafana-operator
+              loki:
+                enabled: true
+              alloy:
+                enabled: true
