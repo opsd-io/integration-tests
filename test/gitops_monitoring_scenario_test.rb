@@ -20,6 +20,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     assert_equal ["apply"], scenario.fetch("execution_modes")
     assert_equal ["tofu"], scenario.fetch("iac_tools")
     assert scenario.fetch("platform_validation")
+    assert scenario.dig("manifest_overrides", "components", "infrastructure", "bastion", "enabled")
     assert_equal "environments/integration", scenario.dig("manifest_overrides", "gitops_repository", "environment_path")
     assert_equal false, scenario.dig("metadata", "version_upgrade", "kubernetes")
   end
@@ -98,6 +99,17 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     end
   end
 
+  def test_checks_cluster_access_before_bootstrap_and_leaves_tunnel_up_during_cleanup
+    with_scenario(use_bastion: true) do |scenario|
+      capture_io { scenario.run }
+
+      names = scenario.events
+      assert_operator names.index(:tunnel), :<, names.index(:api_probe)
+      assert_operator names.index(:api_probe), :<, names.index(:bootstrap)
+      assert_operator names.index(:wait_for_volume), :<, names.index(:close_tunnel)
+    end
+  end
+
   def test_reports_doks_status_if_kubeconfig_is_unavailable
     with_scenario(fail_kubeconfig: true) do |scenario|
       error = assert_raises(RuntimeError) { capture_io { scenario.run } }
@@ -131,7 +143,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     end
   end
 
-  def with_scenario(fail_probe: false, fail_kubeconfig: false)
+  def with_scenario(fail_probe: false, fail_kubeconfig: false, use_bastion: false)
     Dir.mktmpdir("opsd-gitops-test-") do |directory|
       root = Pathname(directory)
       bootstrap = root.join("layers/00-bootstrap/argocd")
@@ -140,6 +152,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       bootstrap.join("test-layer.yaml").write("kind: Application\nmetadata: { name: custom-observability }\n")
       events = []
       repository = FakeRepository.new(events)
+      bastion = FakeBastion.new(events) if use_bastion
       manifest = root.join("manifest.yaml")
       manifest.write(<<~YAML)
         spec:
@@ -162,8 +175,25 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       yield FakeScenario.new(
         rendered: root, manifest_path: manifest, iac_tool: "tofu",
         environment: { "PATH" => ENV.fetch("PATH") }, opsd: "opsd", repository:,
-        read_key: "test-read-key", fail_probe:, fail_kubeconfig:, events:
+        read_key: "test-read-key", fail_probe:, fail_kubeconfig:, events:, bastion:
       )
+    end
+  end
+
+  class FakeBastion
+    def initialize(events)
+      @events = events
+    end
+
+    def connect(ip:, user:, kubeconfig:, context:, guide:)
+      raise "wrong bastion inputs" unless ip == "198.51.100.1" && user == "bastion" && context == "test-cluster"
+      raise "missing kubeconfig or guide path" unless File.file?(kubeconfig) && guide.basename.to_s == "bastion-access.md"
+
+      @events << :tunnel
+    end
+
+    def close
+      @events << :close_tunnel
     end
   end
 
@@ -204,6 +234,13 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
         raise "test kubeconfig is not private" unless File.stat(environment.fetch("KUBECONFIG")).mode & 0o777 == 0o600
 
         "test-cluster"
+      when ["tofu", "output", "-raw", "bastion_ip_address"]
+        "198.51.100.1"
+      when ["tofu", "output", "-raw", "bastion_user"]
+        "bastion"
+      when ["kubectl", "--context", "test-cluster", "get", "namespace", "kube-system", "--request-timeout=30s"]
+        @events << :api_probe
+        ""
       when ["opsd", "bootstrap", "--manifest", @manifest_path]
         raise "missing read key" unless environment["OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY"] == "test-read-key"
         @events << :bootstrap
