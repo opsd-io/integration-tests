@@ -12,6 +12,7 @@ require "uri"
 require "yaml"
 
 require_relative "monitoring_persistence"
+require_relative "platform_capability_probes"
 
 module OPSd
   class GitOpsMonitoringScenario
@@ -19,7 +20,7 @@ module OPSd
     GRAFANA_OPERATOR = "platform-operator"
     SYNC_TIMEOUT = 600
     RESTART_TIMEOUT = 180
-    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil)
+    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil, dns_token: nil)
       @rendered = Pathname(rendered)
       @manifest_path = manifest_path.to_s
       @iac_tool = iac_tool
@@ -28,6 +29,7 @@ module OPSd
       @repository = repository
       @read_key = read_key
       @bastion = bastion
+      @dns_token = dns_token
     end
 
     def run
@@ -101,8 +103,13 @@ module OPSd
       bootstrap_env = @cluster_env.merge("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY" => @read_key)
       run!(bootstrap_env, @opsd, "bootstrap", "--manifest", @manifest_path)
       password = prepare_grafana_operator(manifest)
+      prepare_gateway_dns if @dns_token
+      @platform = PlatformCapabilityProbes.new(
+        rendered: @rendered, kubectl: method(:kubectl), monitoring_cluster: monitoring_cluster, bastion: @bastion
+      )
       seed_root_application
       wait_for_applications(@repository.revision)
+      @platform.run
       verify_persistence(password)
     end
 
@@ -182,6 +189,16 @@ module OPSd
       kubectl("apply", "-f", root.join("projects", "bootstrap.yaml").to_s, "-f", root.join("root-application.yaml").to_s)
     end
 
+    def prepare_gateway_dns
+      issuer = YAML.safe_load_file(@rendered.join("layers/10-infrastructure/gateways/certificates/cluster-issuer.yaml"))
+      reference = issuer.dig("spec", "acme", "solvers", 0, "dns01", "digitalocean", "tokenSecretRef")
+      create(namespace("cert-manager"), {
+        "apiVersion" => "v1", "kind" => "Secret", "type" => "Opaque",
+        "metadata" => { "namespace" => "cert-manager", "name" => reference.fetch("name") },
+        "stringData" => { reference.fetch("key") => @dns_token }
+      })
+    end
+
     def wait_for_applications(revision)
       root_name = YAML.load_file(@rendered.join("layers/00-bootstrap/argocd/root-application.yaml")).dig("metadata", "name")
       expected = @rendered.glob("layers/**/*.yaml").filter_map do |path|
@@ -212,7 +229,7 @@ module OPSd
     end
 
     def verify_persistence(password)
-      cluster = MonitoringCluster.new(context: @context, namespace: NAMESPACE, timeout: RESTART_TIMEOUT, environment: @cluster_env)
+      cluster = monitoring_cluster
       workload, port = MonitoringPersistence::GRAFANA
       pod = cluster.ready_pod(workload)
       token = cluster.with_api(pod, port) do |api|
@@ -225,8 +242,20 @@ module OPSd
       MonitoringPersistence.new(cluster:, grafana_token: token, timeout: RESTART_TIMEOUT).run
     end
 
+    def monitoring_cluster
+      MonitoringCluster.new(context: @context, namespace: NAMESPACE, timeout: RESTART_TIMEOUT, environment: @cluster_env)
+    end
+
     def clean_up_cluster
       kubectl("delete", "namespace", "argocd", "--ignore-not-found", "--timeout=180s")
+      begin
+        @platform&.clean_up
+      ensure
+        clean_up_monitoring
+      end
+    end
+
+    def clean_up_monitoring
       claims = kubectl("-n", NAMESPACE, "get", "pvc", "--ignore-not-found", "-o", "json")
       volumes = claims.empty? ? [] : JSON.parse(claims).fetch("items").filter_map { |claim| claim.dig("spec", "volumeName") }
       kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=180s")

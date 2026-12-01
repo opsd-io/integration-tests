@@ -70,6 +70,19 @@ module OPSd
       @directory = nil
     end
 
+    def forward_port(host, port)
+      raise "Invalid private Gateway forwarding target" unless host.match?(/\A[a-z0-9.-]+\z/i) && port == 443
+
+      local_port = TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
+      _, _, status = Open3.capture3(
+        "ssh", "-F", File::NULL, "-S", @socket, "-O", "forward", "-o", "ExitOnForwardFailure=yes",
+        "-L", "127.0.0.1:#{local_port}:#{host}:#{port}", *@destination
+      )
+      raise "Unable to forward HTTPS to the private Gateway" unless status.success?
+
+      local_port
+    end
+
     private
 
     def verify_guide(path, user)
