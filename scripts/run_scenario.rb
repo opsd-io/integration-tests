@@ -13,6 +13,8 @@ require "yaml"
 require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/command_runner"
 require_relative "../ci/digitalocean_version_resolver"
+require_relative "../ci/gitops_monitoring_scenario"
+require_relative "../ci/private_gitops_repository"
 require_relative "../ci/resource_name"
 require_relative "../ci/version_target"
 
@@ -32,6 +34,21 @@ abort "render-only scenarios cannot run in apply mode" if iac_tool == "render-on
 config = YAML.load_file(compatibility_file)
 scenario = OPSd::PublicScenarioMatrix.expand(config).find { |entry| entry.fetch("id") == scenario_id }
 abort "Unknown public scenario: #{scenario_id}" if scenario.nil?
+abort "Scenario #{scenario_id} does not support #{execution_mode}" unless scenario.fetch("execution_modes").include?(execution_mode)
+
+if scenario.fetch("monitoring_persistence")
+  read_key = ENV.delete("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY")
+  abort "Missing read-only Argo CD deploy key" if read_key.to_s.strip.empty?
+
+  gitops_repository = OPSd::PrivateGitOpsRepository.new(
+    repository: ENV.fetch("OPSD_GITOPS_REPOSITORY", ""),
+    token: ENV.delete("OPSD_GITOPS_PUBLISHER_TOKEN"),
+    run_id: "#{ENV.fetch('GITHUB_RUN_ID', Process.pid.to_s)}-#{ENV.fetch('GITHUB_RUN_ATTEMPT', '1')}"
+  )
+  gitops_repository.verify_private!
+  overrides = scenario.fetch("manifest_overrides").fetch("gitops_repository")
+  overrides.merge!("repository_url" => gitops_repository.ssh_url, "revision" => gitops_repository.branch)
+end
 
 run_root = Pathname(Dir.mktmpdir("opsd-public-#{scenario_id}-"))
 workspace_root = run_root.join("workspace")
@@ -162,6 +179,9 @@ def apply_manifest_overrides!(manifest_path, overrides)
       target[component].merge!(settings)
     end
   end
+  if overrides.key?("layers")
+    spec["layers"] = OPSd::PublicScenarioMatrix.deep_merge(spec.fetch("layers"), overrides.fetch("layers"))
+  end
   File.write(manifest_path, YAML.dump(manifest))
 end
 
@@ -284,19 +304,19 @@ def assert_external_secrets!(rendered, expected:)
   abort "Rendered operator manifest unexpectedly contains bootstrap credentials" if File.read(application_path).match?(/accessToken|DIGITALOCEAN_ACCESS_TOKEN/)
 end
 
-def assert_platform_validation!(rendered)
-  %w[external-dns argocd].each do |module_id|
+def assert_platform_validation!(rendered, module_ids: %w[external-dns argocd])
+  lock = YAML.load_file(rendered.join("opsd.lock.yaml"))
+  module_ids.each do |module_id|
     chart_output = rendered.join("platform", "helm", "#{module_id}.yaml")
     abort "Platform render did not include the #{module_id} Helm output" unless chart_output.file?
     abort "Platform Helm output is empty for #{module_id}" if chart_output.read.strip.empty?
+    chart_pin = Array(lock["helm_charts"]).find { |chart| chart["module"] == module_id }
+    abort "opsd.lock.yaml is missing the #{module_id} chart digest" unless chart_pin && chart_pin["digest"].to_s.match?(/\Asha256:[0-9a-f]{64}\z/)
   end
 
   root_application = rendered.join("layers", "00-bootstrap", "argocd", "root-application.yaml")
   abort "Platform render did not include the Argo CD root Application" unless root_application.file?
 
-  lock = YAML.load_file(rendered.join("opsd.lock.yaml"))
-  chart_pin = Array(lock["helm_charts"]).find { |chart| chart["module"] == "external-dns" }
-  abort "opsd.lock.yaml is missing the ExternalDNS chart digest" unless chart_pin && chart_pin["digest"].match?(/\Asha256:[0-9a-f]{64}\z/)
   abort "opsd.lock.yaml is missing the pinned Kubernetes module commit" unless lock.dig("kubernetes_modules", "commit").to_s.match?(/\A[0-9a-f]{40}\z/)
 end
 
@@ -354,7 +374,7 @@ if execution_mode == "apply" && upgrade_metadata.any?
 end
 
 operations = scenario.fetch("operations", [])
-kubernetes_upgradeable = version_resolution && version_resolution.fetch("kubernetes").fetch("previous")
+kubernetes_upgradeable = version_resolution && upgrade_metadata.fetch("kubernetes", true) && version_resolution.fetch("kubernetes").fetch("previous")
 stages = [{ "label" => "foundation", "operation" => nil, "version_target" => kubernetes_upgradeable ? "previous" : "latest" }]
 if kubernetes_upgradeable
   stages << {
@@ -395,10 +415,20 @@ active_rendered = nil
 cleanup_done = false
 state_path = run_root.join("#{iac_tool}.tfstate")
 at_exit do
-  next unless execution_mode == "apply" && !cleanup_done && active_rendered&.directory?
-
-  warn "Cleaning up the active integration environment"
-  destroy_with_retries!(child_env, iac_tool, chdir: active_rendered)
+  failure = $!
+  begin
+    if execution_mode == "apply" && !cleanup_done && active_rendered&.directory?
+      warn "Cleaning up the active integration environment"
+      destroy_with_retries!(child_env, iac_tool, chdir: active_rendered)
+    end
+  ensure
+    begin
+      gitops_repository&.remove_branch
+    rescue StandardError => error
+      warn "GitOps branch cleanup failed: #{error.message}"
+      exit 1 unless failure
+    end
+  end
 end
 
 stages.each_with_index do |stage, index|
@@ -441,7 +471,11 @@ stages.each_with_index do |stage, index|
   assert_gateway_tls!(rendered, expected_tls: scenario.fetch("expected_gateway_tls", {}))
   assert_external_dns!(rendered, expected: scenario.fetch("expected_external_dns", {}))
   assert_external_secrets!(rendered, expected: scenario.fetch("expected_external_secrets", false))
-  assert_platform_validation!(rendered) if scenario.fetch("platform_validation", false)
+  if scenario.fetch("monitoring_persistence")
+    assert_platform_validation!(rendered, module_ids: %w[argocd kube-prometheus-stack loki alloy])
+  elsif scenario.fetch("platform_validation", false)
+    assert_platform_validation!(rendered)
+  end
   assert_removed_components!(rendered, removed_modules: stage.fetch("covers", [])) if operation&.first&.first == "remove"
   if iac_tool == "render-only"
     puts "Completed render-only scenario stage: #{stage.fetch('label')}"
@@ -472,8 +506,15 @@ end
 
 if execution_mode == "apply"
   final_rendered = run_root.join("rendered-#{stages.length - 1}")
+  if scenario.fetch("monitoring_persistence")
+    OPSd::GitOpsMonitoringScenario.new(
+      rendered: final_rendered, manifest_path:, iac_tool:, environment: child_env, opsd:,
+      repository: gitops_repository, read_key:
+    ).run
+  end
   abort "Unable to clean up the integration environment" unless destroy_with_retries!(child_env, iac_tool, chdir: final_rendered)
   cleanup_done = true
+  gitops_repository&.remove_branch
 end
 
 puts "Scenario passed: #{scenario_id} (#{iac_tool}, modules #{modules_ref}, mode #{execution_mode})"

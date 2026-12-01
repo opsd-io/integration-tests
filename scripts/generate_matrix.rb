@@ -34,8 +34,10 @@ end.map do |ref|
 end
 tools = config.fetch("iac_tools", %w[terraform tofu])
 execution_mode = ENV.fetch("OPSD_EXECUTION_MODE", "plan")
+private_gitops = ENV["OPSD_PRIVATE_GITOPS"] == "true"
 scenarios = OPSd::PublicScenarioMatrix.expand(config).select do |scenario|
-  Array(scenario.fetch("execution_modes", %w[plan apply])).include?(execution_mode)
+  scenario.fetch("execution_modes").include?(execution_mode) &&
+    scenario.fetch("monitoring_persistence") == private_gitops
 end
 
 entries = cli_refs.flat_map do |cli_ref|

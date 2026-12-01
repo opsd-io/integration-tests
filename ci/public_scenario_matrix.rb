@@ -153,6 +153,24 @@ module OPSd
         )
       end
 
+      monitoring_scenario = lifecycle["monitoring_persistence_scenario"]
+      if monitoring_scenario
+        generated_scenarios << scenario(
+          monitoring_scenario.fetch("id"),
+          base.merge(
+            "required_modules" => base_modules,
+            "base_modules" => base_modules,
+            "metadata" => { "version_upgrade" => { "kubernetes" => false } },
+            "manifest_overrides" => deep_merge(lifecycle.fetch("manifest_overrides", {}), monitoring_scenario.fetch("manifest_overrides")),
+            "platform_validation" => true,
+            "monitoring_persistence" => true,
+            "kubernetes_modules_ref" => monitoring_scenario.fetch("kubernetes_modules_ref"),
+            "execution_modes" => ["apply"],
+            "iac_tools" => ["tofu"]
+          )
+        )
+      end
+
       generated_scenarios.map { |entry| entry.merge("provider" => provider) }
     end
 
@@ -177,6 +195,7 @@ module OPSd
         "expected_external_dns" => base.fetch("expected_external_dns", {}),
         "expected_external_secrets" => base.fetch("expected_external_secrets", false),
         "platform_validation" => base.fetch("platform_validation", false),
+        "monitoring_persistence" => base.fetch("monitoring_persistence", false),
         "kubernetes_modules_ref" => base["kubernetes_modules_ref"],
         "execution_modes" => base.fetch("execution_modes", ["plan", "apply"]),
         "iac_tools" => base["iac_tools"]

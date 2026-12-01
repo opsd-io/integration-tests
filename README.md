@@ -53,6 +53,42 @@ workflow and is never written to that file.
 Scenario runs should pin the CLI, provider module, and this repository to
 explicit refs when reproducibility matters.
 
+## Monitoring persistence
+
+The private GitOps `apply` matrix runs `digitalocean-monitoring-persistence`
+with OpenTofu. It provisions an isolated DOKS cluster and uses the CLI to
+synchronize modules, validate and render the platform, and bootstrap Argo CD.
+The runner publishes generated GitOps layers to a run-specific branch in a
+private GitHub repository. After Argo CD has read that commit using its
+read-only SSH credential and reconciled the applications produced by the
+render, the runner runs the persistence probes. On failure it reports
+Kubernetes, Argo CD, and DOKS status before teardown. Cleanup removes
+the monitoring volumes, the cluster, and the run branch. The private
+workflow supplies the GitHub and DigitalOcean credentials.
+
+### Run again on a test cluster
+
+Run this check against an isolated DOKS test cluster with the OPSd monitoring
+charts already deployed at their default release names. It restarts the
+single Grafana, Prometheus, and Loki pods in the selected namespace. Supply a
+short-lived Grafana service-account token for the default organization
+through `OPSD_GRAFANA_TOKEN`. Use a token with permission to create, read,
+and delete dashboards in the root folder. The test was verified with the
+Grafana Admin role.
+
+```sh
+ruby scripts/verify_monitoring_persistence.rb \
+  --context opsd-doks-test \
+  --namespace monitoring
+```
+
+The test requires each replacement pod to reuse its original bound PVC and
+volume. It reads a temporary Grafana dashboard, a historical Prometheus
+sample, and a uniquely marked Loki log before and after the respective
+restarts. The dashboard is deleted after the test. The test log expires under
+Loki's configured retention. The script can be rerun and exits non-zero if
+any check fails. Use `--timeout` to adjust the wait for each restart.
+
 See the [central OPSd contribution guide](https://github.com/opsd-io/.github/blob/main/CONTRIBUTING.md)
 for scenario conventions, local checks, and the public-plan/private-apply test
 flow.
