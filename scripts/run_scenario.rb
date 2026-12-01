@@ -11,6 +11,7 @@ require "tmpdir"
 require "yaml"
 
 require_relative "../ci/public_scenario_matrix"
+require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
@@ -48,6 +49,12 @@ if scenario.fetch("monitoring_persistence")
   gitops_repository.verify_private!
   overrides = scenario.fetch("manifest_overrides").fetch("gitops_repository")
   overrides.merge!("repository_url" => gitops_repository.ssh_url, "revision" => gitops_repository.branch)
+  bastion_config = scenario.dig("manifest_overrides", "components", "infrastructure", "bastion")
+  if bastion_config&.fetch("enabled")
+    bastion = OPSd::BastionAccess.new(cidr: ENV.fetch("OPSD_BASTION_SSH_CIDR", ""))
+    at_exit { bastion.close }
+    bastion_config.fetch("values").merge!(bastion.manifest_values)
+  end
 end
 
 run_root = Pathname(Dir.mktmpdir("opsd-public-#{scenario_id}-"))
@@ -509,7 +516,7 @@ if execution_mode == "apply"
   if scenario.fetch("monitoring_persistence")
     OPSd::GitOpsMonitoringScenario.new(
       rendered: final_rendered, manifest_path:, iac_tool:, environment: child_env, opsd:,
-      repository: gitops_repository, read_key:
+      repository: gitops_repository, read_key:, bastion:
     ).run
   end
   abort "Unable to clean up the integration environment" unless destroy_with_retries!(child_env, iac_tool, chdir: final_rendered)

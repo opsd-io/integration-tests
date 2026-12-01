@@ -58,6 +58,9 @@ explicit refs when reproducibility matters.
 The private GitOps `apply` matrix runs `digitalocean-monitoring-persistence`
 with OpenTofu. It provisions an isolated DOKS cluster and uses the CLI to
 synchronize modules, validate and render the platform, and bootstrap Argo CD.
+The runner validates the generated bastion guide, opens a loopback SSH
+tunnel, and verifies API access before Argo CD bootstrap. The kubeconfig
+stays on the runner for the duration of the checks and cluster cleanup.
 The runner publishes generated GitOps layers to a run-specific branch in a
 private GitHub repository. After Argo CD has read that commit using its
 read-only SSH credential and reconciled the applications produced by the

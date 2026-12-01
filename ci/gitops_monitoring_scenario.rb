@@ -19,7 +19,7 @@ module OPSd
     GRAFANA_OPERATOR = "platform-operator"
     SYNC_TIMEOUT = 600
     RESTART_TIMEOUT = 180
-    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:)
+    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil)
       @rendered = Pathname(rendered)
       @manifest_path = manifest_path.to_s
       @iac_tool = iac_tool
@@ -27,6 +27,7 @@ module OPSd
       @opsd = opsd
       @repository = repository
       @read_key = read_key
+      @bastion = bastion
     end
 
     def run
@@ -42,19 +43,33 @@ module OPSd
           "OPSD_ARGOCD_REPO_USERNAME" => nil, "OPSD_ARGOCD_REPO_PASSWORD" => nil,
           "OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY" => nil
         )
-        @context = run!(@cluster_env, "kubectl", "config", "current-context").strip
-        raise "The test kubeconfig has no active context" if @context.empty?
+        context = run!(@cluster_env, "kubectl", "config", "current-context").strip
+        raise "The test kubeconfig has no active context" if context.empty?
 
+        connect_through_bastion(kubeconfig, context) if @bastion
+        @context = context
         run_gitops_test
       rescue StandardError
         report_diagnostics
         raise
       ensure
-        clean_up_after_test if @context && !@context.empty?
+        begin
+          clean_up_after_test if @context
+        ensure
+          @bastion&.close
+        end
       end
     end
 
     private
+
+    def connect_through_bastion(kubeconfig, context)
+      ip = run!(@environment, @iac_tool, "output", "-raw", "bastion_ip_address").strip
+      user = run!(@environment, @iac_tool, "output", "-raw", "bastion_user").strip
+      @bastion.connect(ip:, user:, kubeconfig:, context:, guide: @rendered.join("bastion-access.md"))
+      puts "Checking Kubernetes API access over the bastion SSH tunnel"
+      run!(@cluster_env, "kubectl", "--context", context, "get", "namespace", "kube-system", "--request-timeout=30s")
+    end
 
     def install_kubectl(directory)
       version = run!(@environment, @iac_tool, "output", "-raw", "cluster_version")[/\A\d+\.\d+\.\d+/]

@@ -121,6 +121,12 @@ scenario_generation:
       id: digitalocean-monitoring-persistence
       kubernetes_modules_ref: 817c94c6a9e3baa5e7a56f1128ffc6fff4aefe06
       manifest_overrides:
+        components:
+          infrastructure:
+            bastion:
+              enabled: true
+              values:
+                egress_preset: web
         gitops_repository:
           environment_path: environments/integration
         layers:
