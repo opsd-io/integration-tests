@@ -14,6 +14,7 @@ require "yaml"
 require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
+require_relative "../ci/digitalocean_network_allocator"
 require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
@@ -379,6 +380,17 @@ run!(child_env, opsd_command(opsd, "config", "profile", "use", "ci"))
 run!(child_env, opsd_command(opsd, "init", "blueprint", scenario.fetch("blueprint"), manifest_path.to_s, "--variant", scenario.fetch("variant")))
 namespace_manifest!(manifest_path, iac_tool, ENV.fetch("OPSD_CLI_REF", "current"), modules_ref)
 apply_manifest_overrides!(manifest_path, scenario.fetch("manifest_overrides", {}))
+if execution_mode == "apply"
+  manifest = YAML.load_file(manifest_path)
+  config = manifest.dig("spec", "compute_groups", 0, "config")
+  if config && config["cluster_subnet"] && config["service_subnet"]
+    token = ENV["DIGITALOCEAN_TOKEN"] || ENV["TF_VAR_digitalocean_token"]
+    allocator = OPSd::DigitalOceanNetworkAllocator.new(token:)
+    config.merge!(allocator.allocate(config))
+    File.write(manifest_path, YAML.dump(manifest))
+    puts "Allocated non-overlapping VPC-native test networks."
+  end
+end
 if scenario.fetch("platform_validation", false)
   run!(child_env, opsd_command(opsd, "modules", "sync", manifest_path.to_s))
 end
