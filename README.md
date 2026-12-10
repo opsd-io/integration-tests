@@ -123,3 +123,13 @@ any check fails. Use `--timeout` to adjust the wait for each restart.
 See the [central OPSd contribution guide](https://github.com/opsd-io/.github/blob/main/CONTRIBUTING.md)
 for scenario conventions, local checks, and the public-plan/private-apply test
 flow.
+
+## CLI release smoke profile
+
+Use `ci/cli-release-compatibility.yaml` for the short OpenTofu release scenario.
+It creates a fresh DOKS cluster, enables automatic patch upgrades through an
+in-place update, verifies the same cluster ID is running with the new setting,
+and destroys the infrastructure with the existing DigitalOcean teardown audit.
+The scenario checks the saved plan before applying the update and rejects any
+plan that destroys a resource. The full Terraform and OpenTofu lifecycle remains
+in `ci/public-compatibility.yaml`.

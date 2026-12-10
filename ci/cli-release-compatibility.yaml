@@ -1,0 +1,27 @@
+version: 1
+provider: digitalocean
+cli_refs: [current]
+iac_tools: [tofu]
+modules:
+  digitalocean:
+    refs: [main]
+
+scenario_generation:
+  base:
+    blueprint: kubernetes-foundation
+    variant: kubernetes
+  lifecycle:
+    id: digitalocean-cli-release-smoke
+    manifest_overrides:
+      kubernetes_config:
+        auto_upgrade: false
+        kubernetes_version: 1.33.1-do.0
+        vpc_ip_range: 10.239.0.0/20
+        cluster_subnet: 10.240.0.0/16
+        service_subnet: 10.241.0.0/19
+    base_modules: [vpc, project, kubernetes]
+    required_modules: [vpc, project, kubernetes]
+    metadata:
+      release_smoke: true
+      version_upgrade:
+        kubernetes: false
