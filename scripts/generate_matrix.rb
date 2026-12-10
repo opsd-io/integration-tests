@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "open3"
 require "yaml"
 
 require_relative "../ci/public_scenario_matrix"
@@ -9,10 +10,16 @@ require_relative "../ci/public_scenario_matrix"
 def immutable_ref(repository, ref)
   return ref if repository.to_s.empty? || ref.match?(/\A[0-9a-f]{40}\z/i)
 
-  candidates = ["refs/heads/#{ref}", "refs/tags/#{ref}"]
-  result = `git ls-remote https://github.com/#{repository}.git #{candidates.join(" ")}`
-  sha = result.lines.map { |line| line.split.first }.compact.first
-  abort "Could not resolve #{repository}@#{ref} to an immutable commit" if sha.to_s.empty?
+  abort "Invalid repository: #{repository}" unless repository.match?(%r{\A[\w.-]+/[\w.-]+\z})
+
+  branch = "refs/heads/#{ref}"
+  tag = "refs/tags/#{ref}"
+  result, _, status = Open3.capture3("git", "ls-remote", "https://github.com/#{repository}.git", branch, tag, "#{tag}^{}")
+  abort "Could not query #{repository}@#{ref}" unless status.success?
+
+  refs = result.lines.to_h { |line| line.split.reverse }
+  sha = refs[branch] || refs["#{tag}^{}"] || refs[tag]
+  abort "Could not resolve #{repository}@#{ref} to an immutable commit" unless sha&.match?(/\A[0-9a-f]{40}\z/)
 
   sha
 end

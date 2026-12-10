@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "json"
 require "open3"
 require "pathname"
 require "rbconfig"
@@ -13,6 +14,7 @@ require "yaml"
 require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
+require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
@@ -401,6 +403,9 @@ end
 operations = scenario.fetch("operations", [])
 kubernetes_upgradeable = version_resolution && upgrade_metadata.fetch("kubernetes", true) && version_resolution.fetch("kubernetes").fetch("previous")
 stages = [{ "label" => "foundation", "operation" => nil, "version_target" => kubernetes_upgradeable ? "previous" : "latest" }]
+if execution_mode == "apply" && scenario.dig("metadata", "release_smoke")
+  stages << { "label" => "update-cluster-in-place", "operation" => nil, "version_target" => "latest", "in_place_update" => true }
+end
 if kubernetes_upgradeable
   stages << {
     "label" => "upgrade-kubernetes",
@@ -444,6 +449,7 @@ if execution_mode == "apply"
   abort "A DigitalOcean token is required for teardown verification" if token.to_s.empty?
 
   teardown_audit = OPSd::DigitalOceanTeardownAudit.new(token:)
+  release_smoke = OPSd::DigitalOceanReleaseSmoke.new(token:) if scenario.dig("metadata", "release_smoke")
 end
 at_exit do
   failure = $!
@@ -485,6 +491,7 @@ stages.each_with_index do |stage, index|
     end
   end
 
+  release_smoke.update_manifest!(manifest_path) if stage["in_place_update"]
   OPSd::VersionTarget.apply!(manifest_path, stage["version_target"], version_resolution, engines: stage["version_engines"])
 
   rendered = run_root.join("rendered-#{index}")
@@ -529,19 +536,35 @@ stages.each_with_index do |stage, index|
   run!(child_env, [iac_tool, "validate"], chdir: rendered)
   plan_args = [iac_tool, "plan", "-refresh=false", "-input=false", "-lock=false"]
   plan_args << "-var=digitalocean_token=public-plan-placeholder" if execution_mode == "plan"
-  run!(child_env, plan_args, chdir: rendered)
-  if execution_mode == "apply"
-    # An initialized stage can destroy the shared state even when its apply fails partway.
-    active_rendered = rendered
-    run!(
-      child_env,
-      [iac_tool, "apply", "-auto-approve", "-input=false", "-lock=false"],
-      chdir: rendered,
-      retries: 3,
-      retry_delay: 30,
-      retry_on: OPSd::CommandRunner::TRANSIENT_API_ERROR
-    )
-    teardown_audit.capture(state_path)
+  saved_plan = stage["in_place_update"] && run_root.join("release-update.plan")
+  begin
+    plan_args << "-out=#{saved_plan}" if saved_plan
+    run!(child_env, plan_args, chdir: rendered)
+    if saved_plan
+      plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
+      abort "Unable to inspect the saved release test plan" unless status.success?
+
+      release_smoke.verify_plan!(JSON.parse(plan_json))
+    end
+    if execution_mode == "apply"
+      # An initialized stage can destroy the shared state even when its apply fails partway.
+      active_rendered = rendered
+      apply_args = [iac_tool, "apply", "-auto-approve", "-input=false", "-lock=false"]
+      apply_args << saved_plan.to_s if saved_plan
+      run!(
+        child_env,
+        apply_args,
+        chdir: rendered,
+        # A partial apply can make a saved plan stale. Destroy tracked resources instead of replaying it.
+        retries: saved_plan ? 1 : 3,
+        retry_delay: 30,
+        retry_on: OPSd::CommandRunner::TRANSIENT_API_ERROR
+      )
+      teardown_audit.capture(state_path)
+      release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
+    end
+  ensure
+    FileUtils.rm_f(saved_plan) if saved_plan
   end
   puts "Completed public scenario stage: #{stage.fetch('label')}"
 end
