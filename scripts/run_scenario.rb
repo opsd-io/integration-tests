@@ -13,6 +13,7 @@ require "yaml"
 require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
+require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
 require_relative "../ci/private_gitops_repository"
@@ -438,13 +439,25 @@ end
 active_rendered = nil
 cleanup_done = false
 state_path = run_root.join("#{iac_tool}.tfstate")
+if execution_mode == "apply"
+  token = ENV["DIGITALOCEAN_TOKEN"] || ENV["TF_VAR_digitalocean_token"]
+  abort "A DigitalOcean token is required for teardown verification" if token.to_s.empty?
+
+  teardown_audit = OPSd::DigitalOceanTeardownAudit.new(token:)
+end
 at_exit do
   failure = $!
   begin
     if execution_mode == "apply" && !cleanup_done && active_rendered&.directory?
       warn "Cleaning up the active integration environment"
-      destroy_with_retries!(child_env, iac_tool, chdir: active_rendered)
+      teardown_audit.capture(state_path)
+      destroyed = destroy_with_retries!(child_env, iac_tool, chdir: active_rendered)
+      teardown_audit.verify!
+      raise "Unable to clean up the integration environment" unless destroyed
     end
+  rescue StandardError => error
+    warn "Integration cleanup verification failed: #{error.message}"
+    exit 1 unless failure
   ensure
     begin
       gitops_repository&.remove_branch
@@ -475,7 +488,6 @@ stages.each_with_index do |stage, index|
   OPSd::VersionTarget.apply!(manifest_path, stage["version_target"], version_resolution, engines: stage["version_engines"])
 
   rendered = run_root.join("rendered-#{index}")
-  active_rendered = rendered if execution_mode == "apply"
   run!(child_env, opsd_command(opsd, "validate", "manifest", manifest_path.to_s))
   if scenario.fetch("platform_validation", false)
     run!(child_env, opsd_command(opsd, "validate", "manifest", manifest_path.to_s, "--platform"))
@@ -519,6 +531,8 @@ stages.each_with_index do |stage, index|
   plan_args << "-var=digitalocean_token=public-plan-placeholder" if execution_mode == "plan"
   run!(child_env, plan_args, chdir: rendered)
   if execution_mode == "apply"
+    # An initialized stage can destroy the shared state even when its apply fails partway.
+    active_rendered = rendered
     run!(
       child_env,
       [iac_tool, "apply", "-auto-approve", "-input=false", "-lock=false"],
@@ -527,6 +541,7 @@ stages.each_with_index do |stage, index|
       retry_delay: 30,
       retry_on: OPSd::CommandRunner::TRANSIENT_API_ERROR
     )
+    teardown_audit.capture(state_path)
   end
   puts "Completed public scenario stage: #{stage.fetch('label')}"
 end
@@ -536,11 +551,13 @@ if execution_mode == "apply"
   if scenario.fetch("monitoring_persistence")
     OPSd::GitOpsMonitoringScenario.new(
       rendered: final_rendered, manifest_path:, iac_tool:, environment: child_env, opsd:,
-      repository: gitops_repository, read_key:, bastion:, dns_token:
+      repository: gitops_repository, read_key:, bastion:, dns_token:,
+      before_cleanup: -> { teardown_audit.capture(state_path) }
     ).run
   end
   abort "Unable to clean up the integration environment" unless destroy_with_retries!(child_env, iac_tool, chdir: final_rendered)
   cleanup_done = true
+  teardown_audit.verify!
   gitops_repository&.remove_branch
 end
 

@@ -88,6 +88,15 @@ On failure the runner reports Kubernetes, Argo CD, and DOKS status before teardo
 removes the test Gateway, monitoring volumes, cluster, and run branch.
 The private workflow supplies the GitHub and DigitalOcean credentials.
 
+Every DigitalOcean apply run records managed resource IDs across its stages.
+Before Kubernetes cleanup it also records associated load balancers, volumes,
+snapshots, and the DOKS node Droplets. After Terraform or OpenTofu destroys the
+environment, the runner checks the recorded IDs with DigitalOcean's read API.
+Resources that remain after the retry window fail the run and are listed in
+the job log. A separately managed DNS record remains the operator's
+responsibility. The verification reads the local state without including its
+contents in logs.
+
 ### Run again on a test cluster
 
 Run this check against an isolated DOKS test cluster with the OPSd monitoring
