@@ -146,6 +146,12 @@ scenario_generation:
                   grafana:
                     admin:
                       existingSecret: ci-grafana-operator
+                    additionalDataSources:
+                      - name: Loki
+                        type: loki
+                        uid: loki
+                        access: proxy
+                        url: http://loki:3100
               loki:
                 enabled: true
               alloy:
