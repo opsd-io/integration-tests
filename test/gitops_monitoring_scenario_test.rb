@@ -83,6 +83,8 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       assert_operator names.index(:bootstrap), :<, names.index(:seed)
       assert_operator names.index(:seed), :<, names.index(:wait)
       assert_operator names.index(:wait), :<, names.index(:verify)
+      assert_operator names.index(:verify), :<, names.index(:capture_resources)
+      assert_operator names.index(:capture_resources), :<, names.index(:delete_argocd)
       assert_operator names.index(:verify), :<, names.index(:delete_argocd)
       assert_operator names.index(:delete_argocd), :<, names.index(:delete_monitoring)
       assert_operator names.index(:delete_monitoring), :<, names.index(:wait_for_volume)
@@ -117,7 +119,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       error = assert_raises(RuntimeError) { capture_io { scenario.run } }
 
       assert_equal "missing kubeconfig", error.message
-      assert_equal [:doks_diagnostics], scenario.events
+      assert_equal [:doks_diagnostics, :capture_resources], scenario.events
     end
   end
 
@@ -177,7 +179,8 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       yield FakeScenario.new(
         rendered: root, manifest_path: manifest, iac_tool: "tofu",
         environment: { "PATH" => ENV.fetch("PATH") }, opsd: "opsd", repository:,
-        read_key: "test-read-key", fail_probe:, fail_kubeconfig:, events:, bastion:
+        read_key: "test-read-key", fail_probe:, fail_kubeconfig:, events:, bastion:,
+        before_cleanup: -> { events << :capture_resources }
       )
     end
   end

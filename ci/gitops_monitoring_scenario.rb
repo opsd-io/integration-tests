@@ -22,7 +22,8 @@ module OPSd
     GRAFANA_OPERATOR = "platform-operator"
     SYNC_TIMEOUT = 600
     RESTART_TIMEOUT = 180
-    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil, dns_token: nil)
+    def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil, dns_token: nil,
+                   before_cleanup: nil)
       @rendered = Pathname(rendered)
       @manifest_path = manifest_path.to_s
       @iac_tool = iac_tool
@@ -32,6 +33,7 @@ module OPSd
       @read_key = read_key
       @bastion = bastion
       @dns_token = dns_token
+      @before_cleanup = before_cleanup
     end
 
     def run
@@ -58,7 +60,11 @@ module OPSd
         raise
       ensure
         begin
-          clean_up_after_test if @context
+          begin
+            @before_cleanup&.call
+          ensure
+            clean_up_after_test if @context
+          end
         ensure
           @bastion&.close
         end
