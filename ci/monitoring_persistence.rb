@@ -3,6 +3,7 @@
 require "json"
 require "net/http"
 require "open3"
+require "openssl"
 require "securerandom"
 require "timeout"
 require "uri"
@@ -17,7 +18,7 @@ module OPSd
       @environment = environment
     end
 
-    def ready_pod(workload)
+    def ready_pod(workload, require_claims: true)
       controller = JSON.parse(kubectl("get", workload, "-o", "json"))
       selector = controller.dig("spec", "selector", "matchLabels")
       raise "#{workload} has no pod selector" if !selector || selector.empty?
@@ -32,7 +33,7 @@ module OPSd
       raise "#{workload} pod is not Ready" unless ready
 
       claims = Array(pod.dig("spec", "volumes")).filter_map { |volume| volume.dig("persistentVolumeClaim", "claimName") }
-      raise "#{workload} pod has no persistent volume claim" if claims.empty?
+      raise "#{workload} pod has no persistent volume claim" if require_claims && claims.empty?
 
       volumes = claims.to_h do |name|
         claim = JSON.parse(kubectl("get", "pvc", name, "-o", "json"))
@@ -93,15 +94,17 @@ module OPSd
   end
 
   class MonitoringAPI
-    def initialize(port)
-      @http = Net::HTTP.new("127.0.0.1", port, nil)
+    def initialize(port, hostname: "127.0.0.1", tls: false)
+      @http = Net::HTTP.new(hostname, port, nil)
+      @http.use_ssl = tls
+      @http.verify_mode = OpenSSL::SSL::VERIFY_PEER if tls
       @http.open_timeout = 5
       @http.read_timeout = 15
     end
 
-    def request(method, path, query: nil, body: nil, token: nil, basic_auth: nil, allow_missing: false)
+    def request(method, path, query: nil, body: nil, token: nil, basic_auth: nil, allow_missing: false, parse_json: true)
       path = "#{path}?#{URI.encode_www_form(query)}" if query
-      headers = { "Accept" => "application/json" }
+      headers = { "Accept" => parse_json ? "application/json" : "text/plain" }
       headers["Content-Type"] = "application/json" if body
       headers["Authorization"] = "Bearer #{token}" if token
       request = Net::HTTPGenericRequest.new(method, !body.nil?, true, path, headers)
@@ -110,6 +113,7 @@ module OPSd
       response = @http.request(request)
       return if allow_missing && response.code == "404"
       raise "#{method} #{path.split('?').first} returned HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+      return response.body unless parse_json
 
       JSON.parse(response.body) unless response.body.nil? || response.body.empty?
     end

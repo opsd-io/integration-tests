@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "base64"
 require "digest"
 require "json"
 require "net/http"
@@ -12,6 +13,7 @@ require "uri"
 require "yaml"
 
 require_relative "monitoring_persistence"
+require_relative "observability_probes"
 require_relative "platform_capability_probes"
 
 module OPSd
@@ -102,7 +104,11 @@ module OPSd
       puts "Installing Argo CD with OPSd bootstrap"
       bootstrap_env = @cluster_env.merge("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY" => @read_key)
       run!(bootstrap_env, @opsd, "bootstrap", "--manifest", @manifest_path)
-      password = prepare_grafana_operator(manifest)
+      values = monitoring_values
+      @alertmanager = values["alertmanager"]
+      grafana = values["grafana"] if values.dig("grafana", "route", "main", "enabled") == true
+      create(namespace(NAMESPACE)) if grafana
+      credentials = prepare_grafana_operator(manifest) unless grafana
       prepare_gateway_dns if @dns_token
       @platform = PlatformCapabilityProbes.new(
         rendered: @rendered, kubectl: method(:kubectl), monitoring_cluster: monitoring_cluster, bastion: @bastion
@@ -110,7 +116,8 @@ module OPSd
       seed_root_application
       wait_for_applications(@repository.revision)
       @platform.run
-      verify_persistence(password)
+      credentials = verify_public_grafana(grafana) if grafana
+      verify_persistence(credentials)
     end
 
     def clean_up_after_test
@@ -181,7 +188,44 @@ module OPSd
         "metadata" => { "namespace" => NAMESPACE, "name" => secret },
         "stringData" => { "admin-user" => GRAFANA_OPERATOR, "admin-password" => password }
       })
-      password
+      [GRAFANA_OPERATOR, password]
+    end
+
+    def monitoring_values
+      path = @rendered.join("layers/20-monitoring/kube-prometheus-stack.yaml")
+      return {} unless path.file?
+
+      YAML.safe_load_file(path).dig("spec", "source", "helm", "valuesObject") || {}
+    end
+
+    def verify_public_grafana(grafana)
+      admin = grafana.fetch("admin")
+      name = admin.fetch("existingSecret")
+      secret = JSON.parse(kubectl("-n", NAMESPACE, "get", "secret", name, "-o", "json"))
+      owner = Array(secret.dig("metadata", "ownerReferences")).find do |reference|
+        reference["kind"] == "ExternalSecret" && reference["apiVersion"].start_with?("external-secrets.io/")
+      end
+      raise "Grafana credentials must be owned by an ExternalSecret" unless owner
+
+      external = JSON.parse(kubectl("-n", NAMESPACE, "get", "externalsecret", owner.fetch("name"), "-o", "json"))
+      ready = Array(external.dig("status", "conditions")).any? { |condition| condition.values_at("type", "status") == %w[Ready True] }
+      raise "Grafana ExternalSecret is not ready" unless ready && external.dig("metadata", "uid") == owner["uid"]
+
+      login = Base64.strict_decode64(secret.fetch("data").fetch(admin.fetch("userKey", "admin-user")))
+      password = Base64.strict_decode64(secret.fetch("data").fetch(admin.fetch("passwordKey", "admin-password")))
+      endpoint = URI(grafana.dig("grafana.ini", "server", "root_url"))
+      unless endpoint.is_a?(URI::HTTPS) && endpoint.userinfo.nil? &&
+             grafana.dig("route", "main", "hostnames") == [endpoint.host]
+        raise "Public Grafana must use its configured HTTPS route hostname"
+      end
+
+      credentials = [login, password]
+      api = MonitoringAPI.new(endpoint.port, hostname: endpoint.host, tls: true)
+      user = api.request("GET", "#{endpoint.path.delete_suffix('/')}/api/user", basic_auth: credentials)
+      raise "Grafana did not authenticate the ExternalSecret operator" unless user.fetch("login") == login
+
+      puts "Verified Grafana operator login through its public HTTPS endpoint."
+      credentials
     end
 
     def seed_root_application
@@ -228,17 +272,17 @@ module OPSd
       end
     end
 
-    def verify_persistence(password)
+    def verify_persistence(credentials)
       cluster = monitoring_cluster
       workload, port = MonitoringPersistence::GRAFANA
       pod = cluster.ready_pod(workload)
       token = cluster.with_api(pod, port) do |api|
-        credentials = [GRAFANA_OPERATOR, password]
         account = api.request("POST", "/api/serviceaccounts", basic_auth: credentials,
                               body: { "name" => "opsd-ci-persistence", "role" => "Admin" })
         api.request("POST", "/api/serviceaccounts/#{account.fetch('id')}/tokens", basic_auth: credentials,
                     body: { "name" => "persistence", "secondsToLive" => 1800 }).fetch("key")
       end
+      ObservabilityProbes.new(cluster:, kubectl: method(:kubectl), grafana_token: token, timeout: RESTART_TIMEOUT).run(alertmanager: @alertmanager)
       MonitoringPersistence.new(cluster:, grafana_token: token, timeout: RESTART_TIMEOUT).run
     end
 

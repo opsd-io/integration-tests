@@ -72,8 +72,19 @@ The DNS record must resolve to the test Gateway from the runner. The TLS
 check compares the served certificate with the leaf certificate provisioned
 in the cluster and verifies its hostname and validity dates.
 
-The runner then checks that monitoring data survives pod restarts. On failure
-it reports Kubernetes, Argo CD, and DOKS status before teardown. Cleanup
+The runner checks kubelet scrape targets, queries Prometheus through Grafana,
+and finds fresh Kubernetes pod and Event markers in Loki and through Grafana,
+with Alloy collecting both markers. It then verifies that monitoring data
+survives pod restarts. When the scenario has a public Grafana route and an
+operator Secret owned by External Secrets, the runner verifies operator login
+over HTTPS with a trusted certificate. When the rendered Alertmanager values
+specify email or Slack test receivers, it checks that the OPSd test alert
+routes to them and Alertmanager reports successful notification requests.
+End-recipient confirmation requires access to the test mailbox or Slack
+channel. The default scenario uses an internal Grafana and no email or Slack
+destinations.
+
+On failure the runner reports Kubernetes, Argo CD, and DOKS status before teardown. Cleanup
 removes the test Gateway, monitoring volumes, cluster, and run branch.
 The private workflow supplies the GitHub and DigitalOcean credentials.
 
