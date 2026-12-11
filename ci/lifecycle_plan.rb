@@ -6,16 +6,19 @@ module OPSd
 
     module_function
 
-    def verify!(plan, removed_modules:)
-      raise "Lifecycle plan is incomplete or errored" if plan["complete"] == false || plan["errored"]
-
-      # A vanished resource can appear as a fresh create in resource_changes.
-      # Use resource_drift to catch it before the provider repeats the write.
-      missing = Array(plan["resource_drift"]).filter_map do |resource|
+    # A vanished resource can appear as a fresh create in resource_changes.
+    def missing_managed_addresses(plan)
+      Array(plan["resource_drift"]).filter_map do |resource|
         next unless resource["mode"] == "managed" && resource.fetch("change").fetch("actions").include?("delete")
 
         resource.fetch("address")
       end
+    end
+
+    def verify!(plan, removed_modules:)
+      raise "Lifecycle plan is incomplete or errored" if plan["complete"] == false || plan["errored"]
+
+      missing = missing_managed_addresses(plan)
       unless missing.empty?
         raise "Refresh reported previously managed resources missing: #{missing.join(', ')}"
       end
