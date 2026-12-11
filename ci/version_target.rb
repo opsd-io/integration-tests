@@ -1,27 +1,30 @@
 # frozen_string_literal: true
 
+require "yaml"
+
 module OPSd
   module VersionTarget
     module_function
 
-    def apply!(manifest_path, target, resolution, engines: nil)
-      return if target.nil? || resolution.nil?
+    def apply!(manifest_path, resolution, kubernetes: nil, database: nil)
+      return unless resolution && (kubernetes || database)
 
       manifest = YAML.load_file(manifest_path)
-      kubernetes_version = resolution.fetch("kubernetes").fetch(target)
-      compute_groups = Array(manifest.dig("spec", "compute_groups"))
-      compute_groups.each do |group|
-        config = group["config"]
-        config["kubernetes_version"] = kubernetes_version if config.is_a?(Hash) && config.key?("kubernetes_version")
+      if kubernetes
+        kubernetes_version = resolution.fetch("kubernetes").fetch(kubernetes)
+        Array(manifest.dig("spec", "compute_groups")).each do |group|
+          config = group["config"]
+          config["kubernetes_version"] = kubernetes_version if config.is_a?(Hash) && config.key?("kubernetes_version")
+        end
       end
 
-      databases = resolution.fetch("databases")
-      Array(manifest.dig("spec", "databases")).each do |database|
-        engine = database["engine"].to_s
-        next if engines && !engines.include?(engine)
-        next unless databases.key?(engine)
+      if database
+        entry = Array(manifest.dig("spec", "databases")).find do |item|
+          item["id"] == database.fetch(:id) && item["engine"] == database.fetch(:engine)
+        end
+        raise "Database #{database.fetch(:id)} not found for version selection" unless entry
 
-        database["version"] = databases.fetch(engine).fetch(target)
+        entry["version"] = resolution.fetch("databases").fetch(entry.fetch("engine")).fetch(database.fetch(:version))
       end
       File.write(manifest_path, YAML.dump(manifest))
     end

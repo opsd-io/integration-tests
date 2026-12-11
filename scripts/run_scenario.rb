@@ -19,6 +19,7 @@ require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
+require_relative "../ci/lifecycle_stages"
 require_relative "../ci/private_gitops_repository"
 require_relative "../ci/resource_name"
 require_relative "../ci/version_target"
@@ -412,46 +413,7 @@ if execution_mode == "apply" && upgrade_metadata.any?
        + (engines.empty? ? "" : ", databases #{engines.join(", ")}")
 end
 
-operations = scenario.fetch("operations", [])
-kubernetes_upgradeable = version_resolution && upgrade_metadata.fetch("kubernetes", true) && version_resolution.fetch("kubernetes").fetch("previous")
-stages = [{ "label" => "foundation", "operation" => nil, "version_target" => kubernetes_upgradeable ? "previous" : "latest" }]
-if execution_mode == "apply" && scenario.dig("metadata", "release_smoke")
-  stages << { "label" => "update-cluster-in-place", "operation" => nil, "version_target" => "latest", "in_place_update" => true }
-end
-if kubernetes_upgradeable
-  stages << {
-    "label" => "upgrade-kubernetes",
-    "operation" => nil,
-    "version_target" => "latest",
-    "version_engines" => []
-  }
-end
-operations.each_with_index do |operation, index|
-  command = operation.fetch("command")
-  args = operation.fetch("args", [])
-  stages << {
-    "label" => operation.fetch("id", "step-#{index + 1}-#{command.join('-')}"),
-    "operation" => [command, args],
-    "covers" => Array(operation["covers"]),
-    "version_target" => if version_resolution && command.length == 3 && command[0] == "add" && command[1] == "database" &&
-                           Array(upgrade_metadata["databases"]).include?(command[2])
-                         version_resolution.fetch("databases").fetch(command[2], {}).fetch("previous", nil) ? "previous" : "latest"
-                       end,
-    "version_engines" => if command.length == 3 && command[0] == "add" && command[1] == "database"
-                           [command[2]]
-                         end
-  }
-  if version_resolution && command.length == 3 && command[0] == "add" && command[1] == "database" &&
-     Array(upgrade_metadata["databases"]).include?(command[2]) &&
-     version_resolution.fetch("databases").fetch(command[2], {}).fetch("previous", nil)
-    stages << {
-      "label" => "upgrade-#{command[2]}",
-      "operation" => nil,
-      "version_target" => "latest",
-      "version_engines" => [command[2]]
-    }
-  end
-end
+stages = OPSd::LifecycleStages.build(scenario, version_resolution, execution_mode:)
 
 active_rendered = nil
 cleanup_done = false
@@ -487,7 +449,7 @@ at_exit do
 end
 
 stages.each_with_index do |stage, index|
-  operation = stage.fetch("operation")
+  operation = stage["operation"]
   unless operation.nil?
     command, args = operation
     if command.length == 3 && command[0] == "add"
@@ -504,7 +466,9 @@ stages.each_with_index do |stage, index|
   end
 
   release_smoke.update_manifest!(manifest_path) if stage["in_place_update"]
-  OPSd::VersionTarget.apply!(manifest_path, stage["version_target"], version_resolution, engines: stage["version_engines"])
+  OPSd::VersionTarget.apply!(
+    manifest_path, version_resolution, kubernetes: stage["kubernetes_target"], database: stage["database_target"]
+  )
 
   rendered = run_root.join("rendered-#{index}")
   run!(child_env, opsd_command(opsd, "validate", "manifest", manifest_path.to_s))
