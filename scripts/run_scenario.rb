@@ -14,6 +14,7 @@ require "yaml"
 require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
+require_relative "../ci/digitalocean_database_visibility"
 require_relative "../ci/digitalocean_network_allocator"
 require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
@@ -419,6 +420,7 @@ if execution_mode == "apply"
   abort "A DigitalOcean token is required for teardown verification" if token.to_s.empty?
 
   teardown_audit = OPSd::DigitalOceanTeardownAudit.new(token:)
+  database_visibility = OPSd::DigitalOceanDatabaseVisibility.new(token:)
   release_smoke = OPSd::DigitalOceanReleaseSmoke.new(token:) if scenario.dig("metadata", "release_smoke")
 end
 at_exit do
@@ -522,13 +524,18 @@ stages.each_with_index do |stage, index|
       abort "Unable to inspect the saved lifecycle plan" unless status.success?
 
       plan = JSON.parse(plan_json)
-      OPSd::LifecyclePlan.verify!(plan, removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) })
+      missing = OPSd::LifecyclePlan.missing_managed_addresses(plan)
+      database_visibility.report_refresh_disagreements(missing, state_path)
+      OPSd::LifecyclePlan.verify!(
+        plan, removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
+      )
       release_smoke.verify_plan!(plan) if stage["in_place_update"]
 
       # Use this initialized stage for cleanup even if the saved plan applies only partially.
       active_rendered = rendered
       run!(child_env, [iac_tool, "apply", "-input=false", "-lock=false", saved_plan.to_s], chdir: rendered)
       teardown_audit.capture(state_path)
+      database_visibility.verify_created!(plan, state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
     rescue JSON::ParserError
       abort "Unable to parse the saved lifecycle plan"
