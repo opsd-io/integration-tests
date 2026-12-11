@@ -19,6 +19,7 @@ require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
+require_relative "../ci/lifecycle_plan"
 require_relative "../ci/lifecycle_stages"
 require_relative "../ci/private_gitops_repository"
 require_relative "../ci/resource_name"
@@ -100,6 +101,11 @@ def command_text(command)
 end
 
 COMMAND_RUNNER = OPSd::CommandRunner.new
+RENDERED_MODULE_NAMES = {
+  "managed-mysql" => "mysql",
+  "managed-postgres" => "postgres",
+  "managed-valkey" => "valkey"
+}.freeze
 
 def run!(environment, command, chdir: CLI_ROOT, retries: 1, retry_delay: 0, retry_on: nil)
   puts "$ #{command_text(command)}"
@@ -126,13 +132,8 @@ def assert_rendered_components!(manifest_path, rendered, required_modules:, base
   manifest = YAML.load_file(manifest_path)
   spec = manifest.fetch("spec", {})
   module_source = rendered.join("main.tf").read
-  module_names = {
-    "managed-mysql" => "mysql",
-    "managed-postgres" => "postgres",
-    "managed-valkey" => "valkey"
-  }
   required_modules.uniq.each do |required_module|
-    module_name = module_names.fetch(required_module, required_module)
+    module_name = RENDERED_MODULE_NAMES.fetch(required_module, required_module)
     next if module_source.match?(/module\s+"#{Regexp.escape(module_name)}"\s*\{/)
 
     # A module is required for the lifecycle only after its corresponding step
@@ -216,13 +217,8 @@ end
 
 def assert_removed_components!(rendered, removed_modules:)
   module_source = rendered.join("main.tf").read
-  module_names = {
-    "managed-mysql" => "mysql",
-    "managed-postgres" => "postgres",
-    "managed-valkey" => "valkey"
-  }
   removed_modules.each do |removed_module|
-    module_name = module_names.fetch(removed_module, removed_module)
+    module_name = RENDERED_MODULE_NAMES.fetch(removed_module, removed_module)
     next unless module_source.match?(/module\s+"#{Regexp.escape(module_name)}(?:_\d+)?"\s*\{/)
 
     abort "Rendered configuration still contains removed module [#{removed_module}]"
@@ -498,7 +494,9 @@ stages.each_with_index do |stage, index|
   elsif scenario.fetch("platform_validation", false)
     assert_platform_validation!(rendered)
   end
-  assert_removed_components!(rendered, removed_modules: stage.fetch("covers", [])) if operation&.first&.first == "remove"
+  removing = operation&.first&.first == "remove"
+  removed_modules = removing ? stage.fetch("covers", []) : []
+  assert_removed_components!(rendered, removed_modules:) if removing
   if iac_tool == "render-only"
     puts "Completed render-only scenario stage: #{stage.fetch('label')}"
     next
@@ -510,37 +508,33 @@ stages.each_with_index do |stage, index|
   run!(child_env, [iac_tool, "fmt", "-recursive"], chdir: rendered)
   run!(child_env, [iac_tool, "fmt", "-check", "-recursive"], chdir: rendered)
   run!(child_env, [iac_tool, "validate"], chdir: rendered)
-  plan_args = [iac_tool, "plan", "-refresh=false", "-input=false", "-lock=false"]
-  plan_args << "-var=digitalocean_token=public-plan-placeholder" if execution_mode == "plan"
-  saved_plan = stage["in_place_update"] && run_root.join("release-update.plan")
-  begin
-    plan_args << "-out=#{saved_plan}" if saved_plan
-    run!(child_env, plan_args, chdir: rendered)
-    if saved_plan
+  if execution_mode == "plan"
+    run!(
+      child_env,
+      [iac_tool, "plan", "-refresh=false", "-input=false", "-lock=false", "-var=digitalocean_token=public-plan-placeholder"],
+      chdir: rendered
+    )
+  else
+    saved_plan = run_root.join("lifecycle.plan")
+    begin
+      run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
       plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
-      abort "Unable to inspect the saved release test plan" unless status.success?
+      abort "Unable to inspect the saved lifecycle plan" unless status.success?
 
-      release_smoke.verify_plan!(JSON.parse(plan_json))
-    end
-    if execution_mode == "apply"
-      # An initialized stage can destroy the shared state even when its apply fails partway.
+      plan = JSON.parse(plan_json)
+      OPSd::LifecyclePlan.verify!(plan, removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) })
+      release_smoke.verify_plan!(plan) if stage["in_place_update"]
+
+      # Use this initialized stage for cleanup even if the saved plan applies only partially.
       active_rendered = rendered
-      apply_args = [iac_tool, "apply", "-auto-approve", "-input=false", "-lock=false"]
-      apply_args << saved_plan.to_s if saved_plan
-      run!(
-        child_env,
-        apply_args,
-        chdir: rendered,
-        # A partial apply can make a saved plan stale. Destroy tracked resources instead of replaying it.
-        retries: saved_plan ? 1 : 3,
-        retry_delay: 30,
-        retry_on: OPSd::CommandRunner::TRANSIENT_API_ERROR
-      )
+      run!(child_env, [iac_tool, "apply", "-input=false", "-lock=false", saved_plan.to_s], chdir: rendered)
       teardown_audit.capture(state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
+    rescue JSON::ParserError
+      abort "Unable to parse the saved lifecycle plan"
+    ensure
+      FileUtils.rm_f(saved_plan)
     end
-  ensure
-    FileUtils.rm_f(saved_plan) if saved_plan
   end
   puts "Completed public scenario stage: #{stage.fetch('label')}"
 end
