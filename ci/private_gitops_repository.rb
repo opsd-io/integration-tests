@@ -55,30 +55,62 @@ module OPSd
         FileUtils.cp_r(layers, destination)
         git("init", "--initial-branch=main", chdir: directory)
         git("add", "--", environment_path, chdir: directory)
-        git("-c", "user.name=OPSd CI", "-c", "user.email=ci@example.test", "-c", "commit.gpgsign=false",
-            "commit", "-m", "Add generated OPSd layers", chdir: directory)
-        @revision = git("rev-parse", "HEAD", chdir: directory).strip
-        # An empty expected value makes the push succeed only if the branch is new.
-        git("push", "--force-with-lease=#{ref}:", @https_url, "HEAD:#{ref}", chdir: directory, authenticate: true)
+        commit_and_push(directory, "Add generated OPSd layers", expected_revision: "")
+      end
+    end
+
+    def replace_file(path, contents)
+      raise "Publish the GitOps test branch first" unless revision
+      unless path.match?(%r{\A[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*/[a-zA-Z0-9_-]+\.yaml\z})
+        raise "Invalid GitOps test manifest path"
+      end
+
+      Dir.mktmpdir("opsd-gitops-update-") do |directory|
+        git("init", "--initial-branch=main", chdir: directory)
+        git("fetch", "--depth=1", @https_url, ref, chdir: directory, authenticate: true)
+        unless git("rev-parse", "FETCH_HEAD", chdir: directory).strip == revision
+          raise "The GitOps test branch changed after publication"
+        end
+
+        git("checkout", "--detach", "FETCH_HEAD", chdir: directory)
+        manifest = Pathname(directory).join(path)
+        raise "The GitOps test manifest must already exist" unless manifest.file? && !manifest.symlink?
+
+        manifest.write(contents)
+        git("add", "--", path, chdir: directory)
+        commit_and_push(directory, "Update the hello-web response", expected_revision: revision)
       end
     end
 
     def remove_branch
-      return unless revision
+      return unless revision || @pending_revision
 
       Dir.mktmpdir("opsd-gitops-cleanup-") do |directory|
         git("init", "--initial-branch=main", chdir: directory)
-        remote = git("ls-remote", "--refs", @https_url, ref, chdir: directory, authenticate: true)
-        unless remote.empty?
-          raise "The GitOps test branch changed after publication" unless remote.split.first == revision
+        remote_revision = git("ls-remote", "--refs", @https_url, ref, chdir: directory, authenticate: true).split.first
+        if remote_revision
+          unless [revision, @pending_revision].include?(remote_revision)
+            raise "The GitOps test branch changed after publication"
+          end
 
-          git("push", "--force-with-lease=#{ref}:#{revision}", @https_url, ":#{ref}", chdir: directory, authenticate: true)
+          git("push", "--force-with-lease=#{ref}:#{remote_revision}", @https_url, ":#{ref}", chdir: directory, authenticate: true)
         end
         @revision = nil
+        @pending_revision = nil
       end
     end
 
     private
+
+    def commit_and_push(directory, message, expected_revision:)
+      git("-c", "user.name=OPSd CI", "-c", "user.email=ci@example.test", "-c", "commit.gpgsign=false",
+          "commit", "-m", message, chdir: directory)
+      # Retain this SHA for cleanup if GitHub accepts the push but the client loses its acknowledgement.
+      @pending_revision = git("rev-parse", "HEAD", chdir: directory).strip
+      git("push", "--force-with-lease=#{ref}:#{expected_revision}", @https_url, "HEAD:#{ref}", chdir: directory, authenticate: true)
+      @revision = @pending_revision
+      @pending_revision = nil
+    end
 
     def ref
       "refs/heads/#{branch}"

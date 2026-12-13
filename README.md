@@ -64,7 +64,11 @@ stays on the runner for the duration of the checks and cluster cleanup.
 The runner publishes generated GitOps layers to a run-specific branch in a
 private GitHub repository. After Argo CD has read that commit using its
 read-only SSH credential and reconciled the applications produced by the
-render, the runner checks that the enabled monitoring claims use bound DOKS
+render, the runner waits for the `hello-web` rollout and checks its HTTP
+response through the Kubernetes Service. It pushes a second Git commit,
+waits for Argo CD to sync that exact revision, and checks the updated
+response. Both commit SHAs and responses appear in the job log.
+The runner also checks that the enabled monitoring claims use bound DOKS
 CSI volumes, the private Gateway has a matching internal LoadBalancer, and
 External Secrets synchronizes a synthetic value through a Kubernetes
 SecretStore. DNS and TLS checks also run when an HTTPS hostname is configured.

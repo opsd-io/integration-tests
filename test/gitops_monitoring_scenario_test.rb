@@ -23,6 +23,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     assert scenario.dig("manifest_overrides", "components", "infrastructure", "bastion", "enabled")
     assert_equal ["private"], scenario.fetch("expected_gateway_profiles")
     assert scenario.fetch("expected_external_secrets")
+    assert scenario.dig("manifest_overrides", "layers", "applications", "enabled")
     assert_equal "environments/integration", scenario.dig("manifest_overrides", "gitops_repository", "environment_path")
     assert_equal false, scenario.dig("metadata", "version_upgrade", "kubernetes")
   end
@@ -61,9 +62,16 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       assert_equal publisher.revision, git("-C", bare.to_s, "rev-parse", ref).strip
       assert_equal "kind: Application\n", git("-C", bare.to_s, "show", "#{ref}:environments/integration/layers/example.yaml")
 
+      first_revision = publisher.revision
+      publisher.replace_file("environments/integration/layers/example.yaml", "kind: Service\n")
+      refute_equal first_revision, publisher.revision
+      assert_equal first_revision, git("-C", bare.to_s, "rev-parse", "#{ref}^").strip
+      assert_equal "kind: Service\n", git("-C", bare.to_s, "show", "#{ref}:environments/integration/layers/example.yaml")
+
       other_commit = git("-C", bare.to_s, "-c", "user.name=Test", "-c", "user.email=ci@example.test", "-c",
                          "commit.gpgsign=false", "commit-tree", "#{ref}^{tree}", "-p", ref, "-m", "New branch owner").strip
       git("-C", bare.to_s, "update-ref", ref, other_commit)
+      assert_raises(RuntimeError) { publisher.replace_file("environments/integration/layers/example.yaml", "kind: Pod\n") }
       assert_raises(RuntimeError) { publisher.remove_branch }
       assert_equal other_commit, git("-C", bare.to_s, "rev-parse", ref).strip
 
@@ -82,7 +90,11 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       assert_operator names.index(:publish), :<, names.index(:bootstrap)
       assert_operator names.index(:bootstrap), :<, names.index(:seed)
       assert_operator names.index(:seed), :<, names.index(:wait)
-      assert_operator names.index(:wait), :<, names.index(:verify)
+      assert_operator names.index(:wait), :<, names.index(:hello_v1)
+      assert_operator names.index(:hello_v1), :<, names.index(:update_git)
+      assert_operator names.index(:update_git), :<, names.rindex(:wait)
+      assert_operator names.rindex(:wait), :<, names.index(:hello_v2)
+      assert_operator names.index(:hello_v2), :<, names.index(:verify)
       assert_operator names.index(:verify), :<, names.index(:capture_resources)
       assert_operator names.index(:capture_resources), :<, names.index(:delete_argocd)
       assert_operator names.index(:verify), :<, names.index(:delete_argocd)
@@ -142,8 +154,18 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     def ssh_url = "ssh://git@github.com/example/platform.git"
     def branch = "opsd-ci/test"
 
-    def publish(**)
+    def publish(layers:, **)
+      raise "missing hello-web fixture" unless layers.join("40-applications/hello-web.yaml").read.include?("Hello from OPSd v1")
+
       @events << :publish
+    end
+
+    def replace_file(path, contents)
+      raise "wrong GitOps update" unless path == "environments/integration/layers/40-applications/hello-web.yaml" &&
+                                        contents.include?("Hello from OPSd v2")
+
+      @revision = "b" * 40
+      @events << :update_git
     end
   end
 
@@ -151,7 +173,9 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
     Dir.mktmpdir("opsd-gitops-test-") do |directory|
       root = Pathname(directory)
       bootstrap = root.join("layers/00-bootstrap/argocd")
-      bootstrap.mkpath
+      bootstrap.join("applications").mkpath
+      root.join("layers/40-applications").mkpath
+      bootstrap.join("applications/applications.yaml").write("kind: Application\nmetadata: { name: opsd-applications }\n")
       bootstrap.join("root-application.yaml").write("kind: Application\nmetadata: { name: opsd-root }\n")
       bootstrap.join("test-layer.yaml").write("kind: Application\nmetadata: { name: custom-observability }\n")
       events = []
@@ -259,11 +283,17 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       case args
       in ["-n", "argocd", "get", "applications.argoproj.io", "-o", "json", "--request-timeout=10s"]
         @events << :wait
-        return JSON.generate("items" => %w[opsd-root custom-observability].map do |name|
+        return JSON.generate("items" => %w[opsd-root custom-observability opsd-applications].map do |name|
           { "metadata" => { "name" => name }, "status" => {
             "health" => { "status" => "Healthy" }, "sync" => { "status" => "Synced", "revision" => @repository.revision }
           } }
         end)
+      in ["-n", "default", "rollout", "status", "deployment/hello-web", "--timeout=180s"]
+        @events << :rollout
+      in ["get", "--raw", "/api/v1/namespaces/default/services/hello-web:http/proxy/", "--request-timeout=15s"]
+        updated = @repository.revision.start_with?("b")
+        @events << (updated ? :hello_v2 : :hello_v1)
+        return updated ? "Hello from OPSd v2\n" : "Hello from OPSd v1\n"
       in ["get", "nodes", "--request-timeout=10s"]
         @events << :diagnostics
       in [*, "--request-timeout=10s"]
