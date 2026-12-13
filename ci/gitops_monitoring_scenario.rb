@@ -22,6 +22,9 @@ module OPSd
     GRAFANA_OPERATOR = "platform-operator"
     SYNC_TIMEOUT = 600
     RESTART_TIMEOUT = 180
+    HELLO_WEB_PATH = "layers/40-applications/hello-web.yaml"
+    HELLO_WEB_INITIAL = "Hello from OPSd v1"
+    HELLO_WEB_UPDATED = "Hello from OPSd v2"
     def initialize(rendered:, manifest_path:, iac_tool:, environment:, opsd:, repository:, read_key:, bastion: nil, dns_token: nil,
                    before_cleanup: nil)
       @rendered = Pathname(rendered)
@@ -106,7 +109,10 @@ module OPSd
         raise "Monitoring scenario must use its private GitOps test branch"
       end
 
-      @repository.publish(layers: @rendered.join("layers"), environment_path: repo.fetch("environment_path"))
+      environment_path = repo.fetch("environment_path")
+      hello_web = File.read(File.join(__dir__, "fixtures", "hello-web.yaml"))
+      @rendered.join(HELLO_WEB_PATH).write(hello_web)
+      @repository.publish(layers: @rendered.join("layers"), environment_path:)
       puts "Installing Argo CD with OPSd bootstrap"
       bootstrap_env = @cluster_env.merge("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY" => @read_key)
       run!(bootstrap_env, @opsd, "bootstrap", "--manifest", @manifest_path)
@@ -121,6 +127,10 @@ module OPSd
       )
       seed_root_application
       wait_for_applications(@repository.revision)
+      verify_hello_web(HELLO_WEB_INITIAL)
+      @repository.replace_file(File.join(environment_path, HELLO_WEB_PATH), hello_web.sub(HELLO_WEB_INITIAL, HELLO_WEB_UPDATED))
+      wait_for_applications(@repository.revision)
+      verify_hello_web(HELLO_WEB_UPDATED)
       @platform.run
       credentials = verify_public_grafana(grafana) if grafana
       verify_persistence(credentials)
@@ -255,7 +265,11 @@ module OPSd
         application = YAML.load_file(path)
         application.dig("metadata", "name") if application.is_a?(Hash) && application["kind"] == "Application"
       end.uniq.sort
-      raise "The GitOps render did not produce root and layer Applications" unless expected.include?(root_name) && expected.size > 1
+      application = YAML.load_file(@rendered.join("layers/00-bootstrap/argocd/applications/applications.yaml"))
+      application_name = application.fetch("metadata").fetch("name")
+      unless expected.include?(root_name) && expected.include?(application_name)
+        raise "The GitOps render did not produce the root and workload Applications"
+      end
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + SYNC_TIMEOUT
       loop do
@@ -265,17 +279,26 @@ module OPSd
           app = status.fetch(name, {})
           app.dig("sync", "status") == "Synced" && app.dig("health", "status") == "Healthy"
         end
-        return if ready && status.dig(root_name, "sync", "revision") == revision
+        revision_ready = [root_name, application_name].all? { |name| status.dig(name, "sync", "revision") == revision }
+        return if ready && revision_ready
 
         if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
           summary = expected.map do |name|
             app = status.fetch(name, {})
             "#{name}=#{app.dig('sync', 'status') || 'pending'}/#{app.dig('health', 'status') || 'pending'}"
           end
-          raise "Argo CD did not sync the generated Git revision: #{summary.join(', ')}"
+          raise "Argo CD did not sync Git revision #{revision}: #{summary.join(', ')}"
         end
         sleep(5)
       end
+    end
+
+    def verify_hello_web(expected)
+      kubectl("-n", "default", "rollout", "status", "deployment/hello-web", "--timeout=#{RESTART_TIMEOUT}s")
+      response = kubectl("get", "--raw", "/api/v1/namespaces/default/services/hello-web:http/proxy/", "--request-timeout=15s")
+      raise "hello-web response did not match #{expected.inspect}" unless response.strip == expected
+
+      puts "Git revision #{@repository.revision} served #{expected.inspect} through hello-web."
     end
 
     def verify_persistence(credentials)

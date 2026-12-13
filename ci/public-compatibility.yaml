@@ -137,6 +137,8 @@ scenario_generation:
         gitops_repository:
           environment_path: environments/integration
         layers:
+          applications:
+            enabled: true
           monitoring:
             enabled: true
             components:
