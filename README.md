@@ -22,6 +22,14 @@ IaC tool, so parallel Terraform and OpenTofu jobs cannot collide in
 DigitalOcean. The lifecycle uses an explicit local backend per IaC tool, so
 the state path is shared between stages without deprecated CLI flags.
 
+In apply mode, a provider refresh can briefly lose sight of a database or user
+created in the preceding stage. If only those resources disappear, the runner
+discards the plan and checks their exact identities through the DigitalOcean
+API. It waits 2, 4, 8 and 16 seconds between checks within a shared 45-second
+retry window. Once all reads succeed, the runner generates a fresh plan and
+repeats the safety checks. It never retries an apply. Persistent drift or a
+failed safety check stops the scenario and triggers recovery and teardown audit.
+
 The lifecycle is declared in `ci/public-compatibility.yaml`. Its steps contain
 OPSd commands and a `covers` list. The required module list is checked both for
 declared step coverage and against the rendered Terraform configuration, so
