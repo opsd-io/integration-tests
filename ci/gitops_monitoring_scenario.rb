@@ -115,7 +115,7 @@ module OPSd
       @repository.publish(layers: @rendered.join("layers"), environment_path:)
       puts "Installing Argo CD with OPSd bootstrap"
       bootstrap_env = @cluster_env.merge("OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY" => @read_key)
-      run!(bootstrap_env, @opsd, "bootstrap", "--manifest", @manifest_path)
+      run!(bootstrap_env, @opsd, "bootstrap", "--context", @context, "--manifest", @manifest_path)
       values = monitoring_values
       @alertmanager = values["alertmanager"]
       grafana = values["grafana"] if values.dig("grafana", "route", "main", "enabled") == true

@@ -270,7 +270,7 @@ class GitOpsMonitoringScenarioTest < Minitest::Test
       when ["kubectl", "--context", "test-cluster", "get", "namespace", "kube-system", "--request-timeout=30s"]
         @events << :api_probe
         ""
-      when ["opsd", "bootstrap", "--manifest", @manifest_path]
+      when ["opsd", "bootstrap", "--context", "test-cluster", "--manifest", @manifest_path]
         raise "missing read key" unless environment["OPSD_ARGOCD_REPO_SSH_PRIVATE_KEY"] == "test-read-key"
         @events << :bootstrap
         ""
