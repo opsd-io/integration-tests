@@ -16,9 +16,12 @@ module OPSd
       @http_client = http_client
       @timeout = timeout
       @poll_interval = poll_interval
+      @recent = {}
     end
 
     def verify_created!(plan, state_path)
+      # Only the immediately following stage can retry a read-after-write disagreement.
+      @recent = {}
       created = Array(plan["resource_changes"]).filter_map do |resource|
         next unless resource["mode"] == "managed" && COLLECTIONS.key?(resource["type"]) &&
                     resource.dig("change", "actions")&.include?("create")
@@ -28,9 +31,10 @@ module OPSd
       return if created.empty?
 
       endpoints = state_endpoints(state_path)
-      pending = created.to_h do |address|
+      identities = created.to_h do |address|
         [address, endpoints.fetch(address) { raise "Created database resource missing from state: #{address}" }]
       end
+      pending = identities.dup
       last_status = {}
       deadline = monotonic_time + @timeout
       until pending.empty?
@@ -51,16 +55,33 @@ module OPSd
 
         sleep([@poll_interval, remaining].min)
       end
+      @recent = identities
       puts "Verified API visibility for #{created.size} newly created database resource(s)."
     end
 
-    def report_refresh_disagreements(addresses, state_path)
-      return if addresses.empty?
+    def recent?(addresses, state_path)
+      return false unless (addresses - @recent.keys).empty?
 
-      state_endpoints(state_path).slice(*addresses).each do |address, endpoint|
-        status = request_status(endpoint)
-        warn "Provider refresh reported #{address} missing. Direct DigitalOcean read: #{describe_status(status)}."
+      current = state_endpoints(state_path)
+      addresses.all? { |address| current[address] == @recent.fetch(address) }
+    end
+
+    def visible_again?(addresses, attempt:)
+      # Check the whole set on each pass. A previous 200 may itself have been transient.
+      visible = true
+      addresses.each do |address|
+        status = request_status(@recent.fetch(address))
+        label = address.sub(/\[".*/, "[redacted]")
+        warn "Database refresh attempt #{attempt}: #{label} returned #{describe_status(status)}."
+        next if status == 200
+
+        unless transient_visibility?(status)
+          raise "DigitalOcean visibility check for #{label} failed: #{describe_status(status)}"
+        end
+
+        visible = false
       end
+      visible
     end
 
     private

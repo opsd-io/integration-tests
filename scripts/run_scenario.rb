@@ -534,16 +534,16 @@ stages.each_with_index do |stage, index|
     report.phase = :plan
     saved_plan = run_root.join("lifecycle.plan")
     begin
-      run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
-      plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
-      abort "Unable to inspect the saved lifecycle plan" unless status.success?
+      plan = OPSd::LifecyclePlan.prepare!(
+        saved_plan, database_visibility:, state_path:,
+        removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
+      ) do
+        run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
+        plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
+        abort "Unable to inspect the saved lifecycle plan" unless status.success?
 
-      plan = JSON.parse(plan_json)
-      missing = OPSd::LifecyclePlan.missing_managed_addresses(plan)
-      database_visibility.report_refresh_disagreements(missing, state_path)
-      OPSd::LifecyclePlan.verify!(
-        plan, removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
-      )
+        JSON.parse(plan_json)
+      end
       release_smoke.verify_plan!(plan) if stage["in_place_update"]
 
       # Use this initialized stage for cleanup even if the saved plan applies only partially.
