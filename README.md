@@ -61,6 +61,9 @@ synchronize modules, validate and render the platform, and bootstrap Argo CD.
 The runner validates the generated bastion guide, opens a loopback SSH
 tunnel, and verifies API access before Argo CD bootstrap. The kubeconfig
 stays on the runner for the duration of the checks and cluster cleanup.
+Use a CLI revision supporting `opsd bootstrap --context` (0.4.0 or later).
+The runner passes the context from the new cluster's private kubeconfig
+explicitly. A missing or mismatched context must stop the installation.
 The runner publishes generated GitOps layers to a run-specific branch in a
 private GitHub repository. After Argo CD has read that commit using its
 read-only SSH credential and reconciled the applications produced by the
