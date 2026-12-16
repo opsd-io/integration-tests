@@ -137,3 +137,17 @@ and destroys the infrastructure with the existing DigitalOcean teardown audit.
 The scenario checks the saved plan before applying the update and rejects any
 plan that destroys a resource. The full Terraform and OpenTofu lifecycle remains
 in `ci/public-compatibility.yaml`.
+
+### Reading a failed lifecycle run
+
+Compare the Terraform and OpenTofu step summaries for the same CLI, test
+and module commits. The stage number starts at one. A failed `destroy` can
+trigger a second attempt (`recovery_destroy`) during exit. Successful recovery
+does not turn a failed scenario green. Read `audit` separately. Only `passed`
+confirms deletion of the tracked inventory. A failed or missing audit leaves
+cleanup unverified, even if the command printed `Destroy complete`.
+
+For an intermittent failure, retain the first failing phase, tool version,
+commits and the three cleanup outcomes. Check the run-owned inventory before
+an authorized repeat on the same pair. Keep state, resource IDs, credentials
+and raw provider output out of public reports.
