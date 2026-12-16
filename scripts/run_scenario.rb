@@ -21,6 +21,7 @@ require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
 require_relative "../ci/lifecycle_plan"
+require_relative "../ci/lifecycle_report"
 require_relative "../ci/lifecycle_stages"
 require_relative "../ci/private_gitops_repository"
 require_relative "../ci/resource_name"
@@ -38,6 +39,16 @@ compatibility_file = TEST_ROOT.join(compatibility_file) unless compatibility_fil
 abort "Unsupported IaC tool: #{iac_tool}" unless %w[terraform tofu render-only].include?(iac_tool)
 abort "Unsupported execution mode: #{execution_mode}" unless %w[plan apply].include?(execution_mode)
 abort "render-only scenarios cannot run in apply mode" if iac_tool == "render-only" && execution_mode == "apply"
+
+report = OPSd::LifecycleReport.new
+if execution_mode == "apply"
+  report.versions(iac_tool, cli_root: CLI_ROOT, test_root: TEST_ROOT, modules_ref: modules_ref)
+  # Exit handlers run in reverse order. Report after recovery, even on an early setup error.
+  at_exit do
+    report.finish(failed: !$!.nil?)
+    report.publish(iac_tool)
+  end
+end
 
 config = YAML.load_file(compatibility_file)
 scenario = OPSd::PublicScenarioMatrix.expand(config).find { |entry| entry.fetch("id") == scenario_id }
@@ -367,10 +378,6 @@ def destroy_with_retries!(environment, iac_tool, chdir:, retries: 12, retry_dela
     retry_delay: retry_delay,
     retry_on: OPSd::CommandRunner::TRANSIENT_API_ERROR
   )
-  true
-rescue RuntimeError => e
-  warn e.message
-  false
 end
 
 run_with_input!(child_env, opsd_command(opsd, "config", "profile", "create", "ci"), "digitalocean\n\nfra1\n")
@@ -425,13 +432,16 @@ if execution_mode == "apply"
 end
 at_exit do
   failure = $!
+  report.finish(failed: !failure.nil?)
   begin
     if execution_mode == "apply" && !cleanup_done && active_rendered&.directory?
       warn "Cleaning up the active integration environment"
       teardown_audit.capture(state_path)
-      destroyed = destroy_with_retries!(child_env, iac_tool, chdir: active_rendered)
-      teardown_audit.verify!
-      raise "Unable to clean up the integration environment" unless destroyed
+      begin
+        report.record(:recovery_destroy) { destroy_with_retries!(child_env, iac_tool, chdir: active_rendered) }
+      ensure
+        report.record(:audit) { teardown_audit.verify! }
+      end
     end
   rescue StandardError => error
     warn "Integration cleanup verification failed: #{error.message}"
@@ -441,12 +451,15 @@ at_exit do
       gitops_repository&.remove_branch
     rescue StandardError => error
       warn "GitOps branch cleanup failed: #{error.message}"
+      report.phase = :branch_cleanup
       exit 1 unless failure
     end
   end
 end
 
 stages.each_with_index do |stage, index|
+  report.stage = index + 1
+  report.phase = :prepare
   operation = stage["operation"]
   unless operation.nil?
     command, args = operation
@@ -503,6 +516,7 @@ stages.each_with_index do |stage, index|
     puts "Completed render-only scenario stage: #{stage.fetch('label')}"
     next
   end
+  report.phase = :initialize
   configure_local_backend!(rendered, state_path)
   run!(child_env, [iac_tool, "init", "-input=false"], chdir: rendered, retries: 3, retry_delay: 5)
   # The rendered directory is a generated artifact. Normalize it first, then
@@ -517,6 +531,7 @@ stages.each_with_index do |stage, index|
       chdir: rendered
     )
   else
+    report.phase = :plan
     saved_plan = run_root.join("lifecycle.plan")
     begin
       run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
@@ -532,8 +547,10 @@ stages.each_with_index do |stage, index|
       release_smoke.verify_plan!(plan) if stage["in_place_update"]
 
       # Use this initialized stage for cleanup even if the saved plan applies only partially.
+      report.phase = :apply
       active_rendered = rendered
       run!(child_env, [iac_tool, "apply", "-input=false", "-lock=false", saved_plan.to_s], chdir: rendered)
+      report.phase = :verify
       teardown_audit.capture(state_path)
       database_visibility.verify_created!(plan, state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
@@ -547,6 +564,7 @@ stages.each_with_index do |stage, index|
 end
 
 if execution_mode == "apply"
+  report.phase = :platform
   final_rendered = run_root.join("rendered-#{stages.length - 1}")
   if scenario.fetch("monitoring_persistence")
     OPSd::GitOpsMonitoringScenario.new(
@@ -555,9 +573,10 @@ if execution_mode == "apply"
       before_cleanup: -> { teardown_audit.capture(state_path) }
     ).run
   end
-  abort "Unable to clean up the integration environment" unless destroy_with_retries!(child_env, iac_tool, chdir: final_rendered)
+  report.record(:destroy) { destroy_with_retries!(child_env, iac_tool, chdir: final_rendered) }
   cleanup_done = true
-  teardown_audit.verify!
+  report.record(:audit) { teardown_audit.verify! }
+  report.phase = :branch_cleanup
   gitops_repository&.remove_branch
 end
 
