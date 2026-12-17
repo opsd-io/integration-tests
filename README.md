@@ -44,13 +44,26 @@ Check the owning run, cloud inventory and cleanup evidence before manual
 recovery. Keep the directory configured when switching back to serial
 execution so abandoned reservations remain excluded.
 
+### Recovering from transient provider errors
+
+During the first stage of a parallel DOKS lifecycle, DigitalOcean can reject
+cluster creation with HTTP 422 and \`overlay create contention, retry later\`.
+The runner allows two retries for this specific response from the cluster
+creation endpoint, waiting 10–15 seconds and then 20–25 seconds. Each retry
+keeps the original lease, captures the partially created resources for the
+teardown audit and discards the used plan. It requires a saved VPC and no
+cluster in local state. A fresh plan must pass the normal checks, leave the
+same VPC unchanged and still create the cluster. Other errors, mixed
+diagnostics and later stages follow the existing failure and cleanup path.
+
 In apply mode, a provider refresh can briefly lose sight of a database or user
 created in the preceding stage. If only those resources disappear, the runner
 discards the plan and checks their exact identities through the DigitalOcean
 API. It waits 2, 4, 8 and 16 seconds between checks within a shared 45-second
 retry window. Once all reads succeed, the runner generates a fresh plan and
-repeats the safety checks. It never retries an apply. Persistent drift or a
-failed safety check stops the scenario and triggers recovery and teardown audit.
+repeats the safety checks. This database recovery runs only during planning.
+Persistent drift or a failed safety check stops the scenario and triggers
+recovery and teardown audit.
 
 The lifecycle is declared in `ci/public-compatibility.yaml`. Its steps contain
 OPSd commands and a `covers` list. The required module list is checked both for

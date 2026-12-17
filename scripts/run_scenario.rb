@@ -20,6 +20,7 @@ require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
 require_relative "../ci/gitops_monitoring_scenario"
+require_relative "../ci/lifecycle_apply"
 require_relative "../ci/lifecycle_plan"
 require_relative "../ci/lifecycle_report"
 require_relative "../ci/lifecycle_stages"
@@ -534,29 +535,36 @@ stages.each_with_index do |stage, index|
       chdir: rendered
     )
   else
-    report.phase = :plan
     saved_plan = run_root.join("lifecycle.plan")
     begin
-      plan = OPSd::LifecyclePlan.prepare!(
-        saved_plan, database_visibility:, state_path:,
-        removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
+      plan = OPSd::LifecycleApply.run!(
+        child_env, iac_tool, chdir: rendered, saved_plan:, state_path:, teardown_audit:, runner: COMMAND_RUNNER,
+        retry_overlay: index.zero? && !parallel_engine.nil? && scenario_id == "digitalocean-kubernetes-lifecycle"
       ) do
-        run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
-        plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
-        abort "Unable to inspect the saved lifecycle plan" unless status.success?
+        report.phase = :plan
+        plan = OPSd::LifecyclePlan.prepare!(
+          saved_plan, database_visibility:, state_path:,
+          removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
+        ) do
+          run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
+          plan_json, _, status = Open3.capture3(child_env, iac_tool, "show", "-json", saved_plan.to_s, chdir: rendered.to_s)
+          abort "Unable to inspect the saved lifecycle plan" unless status.success?
 
-        JSON.parse(plan_json)
+          JSON.parse(plan_json)
+        end
+        release_smoke.verify_plan!(plan) if stage["in_place_update"]
+
+        # Use this initialized stage for cleanup even if the saved plan applies only partially.
+        report.phase = :apply
+        active_rendered = rendered
+        plan
       end
-      release_smoke.verify_plan!(plan) if stage["in_place_update"]
-
-      # Use this initialized stage for cleanup even if the saved plan applies only partially.
-      report.phase = :apply
-      active_rendered = rendered
-      run!(child_env, [iac_tool, "apply", "-input=false", "-lock=false", saved_plan.to_s], chdir: rendered)
       report.phase = :verify
       teardown_audit.capture(state_path)
       database_visibility.verify_created!(plan, state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
+    rescue OPSd::CommandRunner::Failure => error
+      abort error.message
     rescue JSON::ParserError
       abort "Unable to parse the saved lifecycle plan"
     ensure
