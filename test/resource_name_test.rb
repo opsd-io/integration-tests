@@ -21,4 +21,20 @@ class ResourceNameTest < Minitest::Test
     refute_equal first, second
     assert_match(/\A[a-z0-9-]+\z/, first)
   end
+
+  def test_job_identity_includes_the_entire_matrix_entry_and_attempt
+    env = { "GITHUB_RUN_ID" => "101", "GITHUB_RUN_ATTEMPT" => "1", "OPSD_MATRIX_INDEX" => "0" }
+    options = { scenario: "lifecycle", engine: "terraform", cli_ref: "a" * 40, modules_ref: "b" * 40, env: }
+    variants = [options, options.merge(engine: "tofu"), options.merge(scenario: "smoke"),
+                options.merge(cli_ref: "a" * 39 + "b"), options.merge(modules_ref: "b" * 39 + "a")]
+    env.each_key { |key| variants << options.merge(env: env.merge(key => "2")) }
+    names = variants.map do |variant|
+      job = OPSd::ResourceName.job_id(**variant)
+      name = OPSd::ResourceName.bounded("kubernetes-foundation-kubernetes", [variant[:engine], job])
+      assert_operator "#{name}-database-postgres".length, :<=, 63
+      name
+    end
+    assert_equal names.size, names.uniq.size
+    assert_equal OPSd::ResourceName.job_id(**options), OPSd::ResourceName.job_id(**options)
+  end
 end

@@ -57,6 +57,7 @@ entries = cli_refs.flat_map do |cli_ref|
           "modules_ref" => modules_ref,
           "scenario" => scenario.fetch("id"),
           "iac_tool" => iac_tool,
+          "network_leases" => execution_mode == "apply" && provider == "digitalocean",
           "platform_validation" => scenario.fetch("platform_validation", false),
           "kubernetes_modules_ref" => if scenario["kubernetes_modules_ref"]
                                           immutable_ref("opsd-io/modules-kubernetes", scenario.fetch("kubernetes_modules_ref"))

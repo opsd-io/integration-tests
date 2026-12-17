@@ -17,10 +17,32 @@ The DigitalOcean integration suite uses one lifecycle scenario. It creates the
 Kubernetes foundation, applies incremental changes for supported components,
 removes a component again, verifies the final plan, and destroys the
 environment. Each IaC tool gets its own state file and executes the complete
-lifecycle independently. Resource names are namespaced by the workflow run and
-IaC tool, so parallel Terraform and OpenTofu jobs cannot collide in
-DigitalOcean. The lifecycle uses an explicit local backend per IaC tool, so
-the state path is shared between stages without deprecated CLI flags.
+lifecycle independently. Each job derives a name from the repository, run,
+attempt, scenario, tool, matrix index and full revisions. The workspace,
+rendered stages, local backend and saved plan share a fresh job directory.
+Only stages of that job reuse its state.
+
+### Parallel DOKS jobs
+
+The workflow serializes separate apply runs and passes `OPSD_MATRIX_INDEX`
+to distinguish matrix entries. For the full Terraform and OpenTofu pair
+it can opt into `OPSD_DOKS_PARALLEL=true`. Each job must create a dedicated
+VPC and provide `OPSD_DOKS_LEASE_DIR`, an existing persistent directory
+shared by both agents with atomic directory creation.
+
+Before provisioning, the allocator checks live VPC and DOKS networks and
+claims an unused /15 by creating a directory under the lease root. Terraform
+uses 10.128.0.0/11 and OpenTofu uses 10.160.0.0/11 in parallel mode. Each
+claim contains separate pod /16, service /19 and VPC /20 ranges. Allocation
+stops if inventory is unavailable or no suitable block can be claimed.
+
+A failed plan before the first apply returns its unused reservation. Once
+apply begins, successful destruction and the tracked-resource audit must
+both complete before the job removes its own marker and reservation.
+Interrupted jobs can leave reservations behind. Never expire them by age.
+Check the owning run, cloud inventory and cleanup evidence before manual
+recovery. Keep the directory configured when switching back to serial
+execution so abandoned reservations remain excluded.
 
 In apply mode, a provider refresh can briefly lose sight of a database or user
 created in the preceding stage. If only those resources disappear, the runner
