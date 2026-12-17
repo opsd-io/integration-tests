@@ -7,6 +7,16 @@ module OPSd
   class CommandRunner
     Result = Struct.new(:status, :output, keyword_init: true)
 
+    # Let the caller inspect the provider diagnostic without adding it to the exception message.
+    class Failure < RuntimeError
+      attr_reader :output
+
+      def initialize(message, output)
+        super(message)
+        @output = output
+      end
+    end
+
     TRANSIENT_API_ERROR = /
       (?:\b429\b|\b500\b|\b502\b|\b503\b|\b504\b)|
       rate\s+limit|too\s+many\s+requests|temporarily\s+unavailable|
@@ -35,7 +45,8 @@ module OPSd
         @sleeper.call(retry_delay)
       end
 
-      raise "Command failed after #{attempts} attempt(s) with status #{result.status.exitstatus || 1}: #{command_text(command)}"
+      message = "Command failed after #{attempts} attempt(s) with status #{result.status.exitstatus || 1}: #{command_text(command)}"
+      raise Failure.new(message, result.output)
     end
 
     def retryable?(output, pattern)
