@@ -7,6 +7,60 @@ module OPSd
     REFRESH_DELAYS = [2, 4, 8, 16].freeze
     REFRESH_TIMEOUT = 45
 
+    # A successful in-place version change can precede the provider reporting
+    # "upgrading". Only the cluster upgraded by this run can explain that drift.
+    DoksUpgrade = Data.define(:address, :id, :version) do
+      def self.from_plan(plan)
+        clusters = Array(plan["resource_changes"]).select do |item|
+          item["mode"] == "managed" && item["type"] == "digitalocean_kubernetes_cluster"
+        end
+        return unless clusters.size == 1
+
+        cluster = clusters.first
+        change = cluster.fetch("change")
+        return unless change["actions"] == ["update"]
+
+        id = change.dig("before", "id")
+        previous = change.dig("before", "version")
+        target = change.dig("after", "version")
+        return if id.to_s.empty? || previous.to_s.empty? || target.to_s.empty? || previous == target
+        return unless change.dig("after", "id") == id
+
+        new(cluster.fetch("address"), id, target)
+      end
+
+      def status_only?(drift)
+        return false unless same_cluster?(drift) && drift.dig("change", "actions") == ["update"]
+
+        before, after = drift.fetch("change").values_at("before", "after")
+        return false unless before.is_a?(Hash) && after.is_a?(Hash)
+        return false unless before["id"] == id && before["version"] == version
+
+        transition = [before["status"], after["status"]]
+        return false unless transition == %w[running upgrading] || transition == %w[upgrading running]
+
+        before.except("status") == after.except("status")
+      end
+
+      def unchanged?(plan)
+        matches = Array(plan["resource_changes"]).select { |item| same_cluster?(item) }
+        return false unless matches.size == 1
+
+        change = matches.first.fetch("change")
+        return false unless change["actions"] == ["no-op"]
+
+        %w[before after].all? do |side|
+          change.dig(side, "id") == id && change.dig(side, "version") == version
+        end
+      end
+
+      private
+
+      def same_cluster?(item)
+        item["mode"] == "managed" && item["type"] == "digitalocean_kubernetes_cluster" && item["address"] == address
+      end
+    end
+
     class MissingResources < RuntimeError
       attr_reader :addresses
 
@@ -29,7 +83,7 @@ module OPSd
     end
 
     # The block only writes and inspects a fresh plan. Never include apply in this loop.
-    def prepare!(saved_plan, removed_modules:, database_visibility:, state_path:)
+    def prepare!(saved_plan, removed_modules:, database_visibility:, state_path:, doks_upgrade: nil)
       attempt = 0
       deadline = nil
       watched = []
@@ -41,9 +95,9 @@ module OPSd
         rescue MissingResources => error
           saved_plan.delete
           watched |= error.addresses
-          raise unless only_missing_resources?(plan) && database_visibility.recent?(watched, state_path)
+          raise unless only_missing_resources?(plan, doks_upgrade) && database_visibility.recent?(watched, state_path)
         else
-          verify_recovery!(plan, watched) unless watched.empty?
+          verify_recovery!(plan, watched, doks_upgrade) unless watched.empty?
           return plan
         end
 
@@ -64,14 +118,24 @@ module OPSd
       end
     end
 
-    def only_missing_resources?(plan)
-      plan.fetch("resource_drift").all? do |item|
+    def recovery_drift(plan, doks_upgrade)
+      drift = Array(plan["resource_drift"])
+      return drift unless doks_upgrade
+
+      # Check the proposed action on every replan even if the status has settled.
+      raise "Expected the upgraded DOKS cluster to remain unchanged during database refresh" unless doks_upgrade.unchanged?(plan)
+
+      drift.reject { |item| doks_upgrade.status_only?(item) }
+    end
+
+    def only_missing_resources?(plan, doks_upgrade)
+      recovery_drift(plan, doks_upgrade).all? do |item|
         item["mode"] == "managed" && item.dig("change", "actions") == ["delete"]
       end
     end
 
-    def verify_recovery!(plan, watched)
-      raise "Unexpected drift during database refresh" if Array(plan["resource_drift"]).any?
+    def verify_recovery!(plan, watched, doks_upgrade)
+      raise "Unexpected drift during database refresh" if recovery_drift(plan, doks_upgrade).any?
 
       Array(plan["resource_changes"]).each do |item|
         next unless watched.include?(item["address"]) && item.dig("change", "actions").include?("create")
