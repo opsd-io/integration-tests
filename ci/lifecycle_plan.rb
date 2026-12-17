@@ -9,7 +9,7 @@ module OPSd
 
     # A successful in-place version change can precede the provider reporting
     # "upgrading". Only the cluster upgraded by this run can explain that drift.
-    DoksUpgrade = Data.define(:address, :id, :version) do
+    DoksUpgrade = Data.define(:address, :id, :source, :version) do
       def self.from_plan(plan)
         clusters = Array(plan["resource_changes"]).select do |item|
           item["mode"] == "managed" && item["type"] == "digitalocean_kubernetes_cluster"
@@ -26,7 +26,7 @@ module OPSd
         return if id.to_s.empty? || previous.to_s.empty? || target.to_s.empty? || previous == target
         return unless change.dig("after", "id") == id
 
-        new(cluster.fetch("address"), id, target)
+        new(cluster.fetch("address"), id, previous, target)
       end
 
       def status_only?(drift)
