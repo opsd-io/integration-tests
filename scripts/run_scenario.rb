@@ -461,6 +461,7 @@ at_exit do
   end
 end
 
+doks_upgrade = nil
 stages.each_with_index do |stage, index|
   report.stage = index + 1
   report.phase = :prepare
@@ -543,7 +544,7 @@ stages.each_with_index do |stage, index|
       ) do
         report.phase = :plan
         plan = OPSd::LifecyclePlan.prepare!(
-          saved_plan, database_visibility:, state_path:,
+          saved_plan, database_visibility:, state_path:, doks_upgrade:,
           removed_modules: removed_modules.map { |name| RENDERED_MODULE_NAMES.fetch(name, name) }
         ) do
           run!(child_env, [iac_tool, "plan", "-refresh=true", "-input=false", "-lock=false", "-out=#{saved_plan}"], chdir: rendered)
@@ -561,6 +562,9 @@ stages.each_with_index do |stage, index|
       end
       report.phase = :verify
       teardown_audit.capture(state_path)
+      if stage["label"] == "upgrade-kubernetes"
+        doks_upgrade = OPSd::LifecyclePlan::DoksUpgrade.from_plan(plan)
+      end
       database_visibility.verify_created!(plan, state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
     rescue OPSd::CommandRunner::Failure => error

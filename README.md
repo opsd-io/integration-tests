@@ -62,8 +62,13 @@ discards the plan and checks their exact identities through the DigitalOcean
 API. It waits 2, 4, 8 and 16 seconds between checks within a shared 45-second
 retry window. Once all reads succeed, the runner generates a fresh plan and
 repeats the safety checks. This database recovery runs only during planning.
-Persistent drift or a failed safety check stops the scenario and triggers
-recovery and teardown audit.
+
+During these checks, a DOKS cluster upgraded in place by this run may switch
+between `running` and `upgrading`. Only its status may change. The cluster
+address, ID and target version must match the applied upgrade, and every
+plan in the retry window must show a `no-op` for that cluster. Any other
+drift, persistent database absence or failed safety check stops the scenario
+and triggers recovery and teardown audit.
 
 The lifecycle is declared in `ci/public-compatibility.yaml`. Its steps contain
 OPSd commands and a `covers` list. The required module list is checked both for
