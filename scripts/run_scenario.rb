@@ -23,6 +23,7 @@ require_relative "../ci/gitops_monitoring_scenario"
 require_relative "../ci/lifecycle_plan"
 require_relative "../ci/lifecycle_report"
 require_relative "../ci/lifecycle_stages"
+require_relative "../ci/network_lease"
 require_relative "../ci/private_gitops_repository"
 require_relative "../ci/resource_name"
 require_relative "../ci/version_target"
@@ -92,7 +93,10 @@ if scenario.fetch("monitoring_persistence")
   end
 end
 
-run_root = Pathname(Dir.mktmpdir("opsd-public-#{scenario_id}-"))
+job_id = OPSd::ResourceName.job_id(
+  scenario: scenario_id, engine: iac_tool, cli_ref: ENV.fetch("OPSD_CLI_REF", "current"), modules_ref:
+)
+run_root = Pathname(Dir.mktmpdir("opsd-#{iac_tool}-#{job_id}-"))
 workspace_root = run_root.join("workspace")
 manifest_path = run_root.join("environment.yaml")
 opsd = CLI_ROOT.join("bin/opsd").to_s
@@ -170,25 +174,10 @@ def remove_placeholder_credentials!(rendered)
   end
 end
 
-def namespace_manifest!(manifest_path, iac_tool, cli_ref, modules_ref)
+def namespace_manifest!(manifest_path, iac_tool, job_id)
   manifest = YAML.load_file(manifest_path)
   metadata = manifest.fetch("metadata")
-  base_name = metadata.fetch("name")
-  run_id = ENV.fetch("GITHUB_RUN_ID", Process.pid.to_s)
-  attempt = ENV.fetch("GITHUB_RUN_ATTEMPT", "1")
-  ref_label = lambda do |ref|
-    label = ref.to_s.downcase.gsub(/[^a-z0-9-]/, "-")
-    label = label.gsub(/-+/, "-").sub(/\A-/, "").sub(/-\z/, "")
-    label.empty? ? "ref" : label[0, 24].sub(/-\z/, "")
-  end
-  labels = [
-    iac_tool,
-    "cli-#{ref_label.call(cli_ref)}",
-    "modules-#{ref_label.call(modules_ref)}",
-    run_id,
-    attempt
-  ]
-  metadata["name"] = OPSd::ResourceName.bounded(base_name, labels)
+  metadata["name"] = OPSd::ResourceName.bounded(metadata.fetch("name"), [iac_tool, job_id])
   File.write(manifest_path, YAML.dump(manifest))
 end
 
@@ -383,14 +372,28 @@ end
 run_with_input!(child_env, opsd_command(opsd, "config", "profile", "create", "ci"), "digitalocean\n\nfra1\n")
 run!(child_env, opsd_command(opsd, "config", "profile", "use", "ci"))
 run!(child_env, opsd_command(opsd, "init", "blueprint", scenario.fetch("blueprint"), manifest_path.to_s, "--variant", scenario.fetch("variant")))
-namespace_manifest!(manifest_path, iac_tool, ENV.fetch("OPSD_CLI_REF", "current"), modules_ref)
+namespace_manifest!(manifest_path, iac_tool, job_id)
 apply_manifest_overrides!(manifest_path, scenario.fetch("manifest_overrides", {}))
+active_rendered = nil
 if execution_mode == "apply"
   manifest = YAML.load_file(manifest_path)
   config = manifest.dig("spec", "compute_groups", 0, "config")
-  if config && config["cluster_subnet"] && config["service_subnet"]
+  native = config && config["cluster_subnet"] && config["service_subnet"]
+  lease_directory = ENV.fetch("OPSD_DOKS_LEASE_DIR", "")
+  if ENV["OPSD_DOKS_PARALLEL"] == "true"
+    abort "Parallel apply requires a dedicated VPC and native subnets" unless native && config["create_vpc"] != false
+    abort "Parallel apply requires a shared network lease directory" if lease_directory.empty?
+    parallel_engine = iac_tool
+  end
+  if native
+    unless lease_directory.empty?
+      lease = OPSd::NetworkLease.new(directory: lease_directory, owner: job_id)
+      # No cloud writes before active_rendered is set. Once apply starts,
+      # only a successful teardown audit can return the lease.
+      at_exit { lease.release! unless active_rendered }
+    end
     token = ENV["DIGITALOCEAN_TOKEN"] || ENV["TF_VAR_digitalocean_token"]
-    allocator = OPSd::DigitalOceanNetworkAllocator.new(token:)
+    allocator = OPSd::DigitalOceanNetworkAllocator.new(token:, lease:, parallel_engine:)
     config.merge!(allocator.allocate(config))
     File.write(manifest_path, YAML.dump(manifest))
     puts "Allocated non-overlapping VPC-native test networks."
@@ -419,7 +422,6 @@ end
 
 stages = OPSd::LifecycleStages.build(scenario, version_resolution, execution_mode:)
 
-active_rendered = nil
 cleanup_done = false
 state_path = run_root.join("#{iac_tool}.tfstate")
 if execution_mode == "apply"
@@ -442,6 +444,7 @@ at_exit do
       ensure
         report.record(:audit) { teardown_audit.verify! }
       end
+      lease&.release!
     end
   rescue StandardError => error
     warn "Integration cleanup verification failed: #{error.message}"
@@ -576,6 +579,7 @@ if execution_mode == "apply"
   report.record(:destroy) { destroy_with_retries!(child_env, iac_tool, chdir: final_rendered) }
   cleanup_done = true
   report.record(:audit) { teardown_audit.verify! }
+  lease&.release!
   report.phase = :branch_cleanup
   gitops_repository&.remove_branch
 end
