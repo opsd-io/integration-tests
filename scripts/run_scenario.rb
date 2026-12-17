@@ -15,6 +15,7 @@ require_relative "../ci/public_scenario_matrix"
 require_relative "../ci/bastion_access"
 require_relative "../ci/command_runner"
 require_relative "../ci/digitalocean_database_visibility"
+require_relative "../ci/digitalocean_kubernetes_upgrade"
 require_relative "../ci/digitalocean_network_allocator"
 require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
@@ -410,7 +411,7 @@ if execution_mode == "apply" && upgrade_metadata.any?
   manifest = YAML.load_file(manifest_path)
   engines = Array(upgrade_metadata["databases"])
   resolver = OPSd::DigitalOceanVersionResolver.new(
-    token: ENV.fetch("DIGITALOCEAN_TOKEN", ENV.fetch("TF_VAR_digitalocean_token"))
+    token: ENV.fetch("DIGITALOCEAN_TOKEN") { ENV.fetch("TF_VAR_digitalocean_token") }
   )
   version_resolution = resolver.resolve(region: manifest.dig("metadata", "region"), engines: engines)
   File.write(run_root.join("version-resolution.yaml"), YAML.dump(version_resolution))
@@ -462,6 +463,7 @@ at_exit do
 end
 
 doks_upgrade = nil
+upgrade_replanned = false
 stages.each_with_index do |stage, index|
   report.stage = index + 1
   report.phase = :prepare
@@ -481,12 +483,20 @@ stages.each_with_index do |stage, index|
     end
   end
 
+  upgrade_check = nil
+  if stage["label"] == "upgrade-kubernetes" && stage["kubernetes_target"] == "latest"
+    versions = version_resolution.fetch("kubernetes")
+    upgrade_check = OPSd::DigitalOceanKubernetesUpgrade.new(token:, state_path:, catalog_target: versions.fetch("latest"))
+    versions["latest"] = upgrade_check.select!
+    File.write(run_root.join("version-resolution.yaml"), YAML.dump(version_resolution))
+  end
   release_smoke.update_manifest!(manifest_path) if stage["in_place_update"]
   OPSd::VersionTarget.apply!(
     manifest_path, version_resolution, kubernetes: stage["kubernetes_target"], database: stage["database_target"]
   )
 
   rendered = run_root.join("rendered-#{index}")
+  rendered = run_root.join("rendered-#{index}-replan") if upgrade_check && upgrade_replanned
   run!(child_env, opsd_command(opsd, "validate", "manifest", manifest_path.to_s))
   if scenario.fetch("platform_validation", false)
     run!(child_env, opsd_command(opsd, "validate", "manifest", manifest_path.to_s, "--platform"))
@@ -554,6 +564,7 @@ stages.each_with_index do |stage, index|
           JSON.parse(plan_json)
         end
         release_smoke.verify_plan!(plan) if stage["in_place_update"]
+        upgrade_check&.verify_plan!(plan)
 
         # Use this initialized stage for cleanup even if the saved plan applies only partially.
         report.phase = :apply
@@ -562,11 +573,18 @@ stages.each_with_index do |stage, index|
       end
       report.phase = :verify
       teardown_audit.capture(state_path)
-      if stage["label"] == "upgrade-kubernetes"
+      if upgrade_check
         doks_upgrade = OPSd::LifecyclePlan::DoksUpgrade.from_plan(plan)
       end
       database_visibility.verify_created!(plan, state_path)
       release_smoke&.verify_cluster!(state_path, auto_upgrade: stage["in_place_update"] == true)
+    rescue OPSd::DigitalOceanKubernetesUpgrade::Changed
+      # Only the read-only check immediately before apply can request a replan.
+      raise "DOKS upgrade path did not stabilize after replanning" if upgrade_replanned
+
+      warn "DOKS upgrade path changed. Discarding the saved plan and rendering a fresh configuration."
+      upgrade_replanned = true
+      redo
     rescue OPSd::CommandRunner::Failure => error
       abort error.message
     rescue JSON::ParserError

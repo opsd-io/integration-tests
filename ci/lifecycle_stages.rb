@@ -6,8 +6,10 @@ module OPSd
 
     def build(scenario, resolution, execution_mode:)
       upgrade = scenario.dig("metadata", "version_upgrade") || {}
-      upgrade_kubernetes = resolution && upgrade.fetch("kubernetes", true) &&
-                           resolution.fetch("kubernetes").fetch("previous")
+      upgrade_kubernetes = resolution && upgrade.fetch("kubernetes", true)
+      if upgrade_kubernetes && !resolution.fetch("kubernetes")["previous"]
+        raise "DOKS upgrade coverage requires two distinct catalog versions"
+      end
       stages = [{ "label" => "foundation", "kubernetes_target" => upgrade_kubernetes ? "previous" : "latest" }]
       if execution_mode == "apply" && scenario.dig("metadata", "release_smoke")
         stages << { "label" => "update-cluster-in-place", "in_place_update" => true }

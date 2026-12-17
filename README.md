@@ -22,6 +22,23 @@ attempt, scenario, tool, matrix index and full revisions. The workspace,
 rendered stages, local backend and saved plan share a fresh job directory.
 Only stages of that job reuse its state.
 
+### Choosing a DOKS upgrade
+
+The full lifecycle uses the catalog to select the initial version and the
+target major/minor series. It requires two distinct catalog versions. Before
+planning the upgrade, the runner reads the cluster identified by the local
+`cluster_id` output and its [available upgrades](https://docs.digitalocean.com/reference/pydo/reference/kubernetes/get_available_upgrades/).
+It selects the highest newer version offered in the intended series. Each
+read-only check allows four attempts within 45 seconds, with delays of 2, 4
+and 8 seconds. Missing upgrade coverage fails the scenario.
+
+Before applying the saved plan, the runner checks the path again and requires
+an in-place change on the same cluster from the verified source to the selected
+target. If the path changes, it discards the plan, renders again and repeats
+all checks once. Another change or a rejected apply stops the upgrade and
+triggers normal cleanup and audit. Database versions are selected separately.
+The short release profile keeps its automatic-upgrade setting check.
+
 ### Parallel DOKS jobs
 
 The workflow serializes separate apply runs and passes `OPSD_MATRIX_INDEX`

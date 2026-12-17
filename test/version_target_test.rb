@@ -57,6 +57,17 @@ class VersionTargetTest < Minitest::Test
     end
   end
 
+  def test_a_single_catalog_version_cannot_silently_remove_full_upgrade_coverage
+    resolution = RESOLUTION.merge("kubernetes" => { "previous" => nil, "latest" => "1.37.2-do.1" })
+    scenario = { "metadata" => { "version_upgrade" => { "kubernetes" => true } } }
+    error = assert_raises(RuntimeError) { OPSd::LifecycleStages.build(scenario, resolution, execution_mode: "apply") }
+    assert_match(/requires two distinct/, error.message)
+
+    scenario["metadata"]["version_upgrade"]["kubernetes"] = false
+    stages = OPSd::LifecycleStages.build(scenario, resolution, execution_mode: "apply")
+    assert_equal ["foundation"], stages.map { |stage| stage["label"] }
+  end
+
   def test_plan_and_short_profiles_keep_their_stage_shapes
     scenario = { "metadata" => { "release_smoke" => true, "version_upgrade" => { "kubernetes" => false } } }
     plan = OPSd::LifecycleStages.build(scenario, nil, execution_mode: "plan")
