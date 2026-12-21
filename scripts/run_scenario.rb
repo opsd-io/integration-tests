@@ -20,6 +20,7 @@ require_relative "../ci/digitalocean_network_allocator"
 require_relative "../ci/digitalocean_release_smoke"
 require_relative "../ci/digitalocean_teardown_audit"
 require_relative "../ci/digitalocean_version_resolver"
+require_relative "../ci/doks_region"
 require_relative "../ci/gitops_monitoring_scenario"
 require_relative "../ci/lifecycle_apply"
 require_relative "../ci/lifecycle_plan"
@@ -371,7 +372,8 @@ def destroy_with_retries!(environment, iac_tool, chdir:, retries: 12, retry_dela
   )
 end
 
-run_with_input!(child_env, opsd_command(opsd, "config", "profile", "create", "ci"), "digitalocean\n\nfra1\n")
+region = OPSd::DoksRegion.profile_region(execution_mode, scenario)
+run_with_input!(child_env, opsd_command(opsd, "config", "profile", "create", "ci"), "digitalocean\n\n#{region}\n")
 run!(child_env, opsd_command(opsd, "config", "profile", "use", "ci"))
 run!(child_env, opsd_command(opsd, "init", "blueprint", scenario.fetch("blueprint"), manifest_path.to_s, "--variant", scenario.fetch("variant")))
 namespace_manifest!(manifest_path, iac_tool, job_id)
@@ -379,6 +381,9 @@ apply_manifest_overrides!(manifest_path, scenario.fetch("manifest_overrides", {}
 active_rendered = nil
 if execution_mode == "apply"
   manifest = YAML.load_file(manifest_path)
+  if (size = scenario.dig("metadata", "doks_node_size")) && !ENV["OPSD_DOKS_REGION"].to_s.empty?
+    OPSd::DoksRegion.verify!(manifest, region, size)
+  end
   config = manifest.dig("spec", "compute_groups", 0, "config")
   native = config && config["cluster_subnet"] && config["service_subnet"]
   lease_directory = ENV.fetch("OPSD_DOKS_LEASE_DIR", "")

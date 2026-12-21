@@ -22,6 +22,18 @@ attempt, scenario, tool, matrix index and full revisions. The workspace,
 rendered stages, local backend and saved plan share a fresh job directory.
 Only stages of that job reuse its state.
 
+### DOKS region for cloud tests
+
+The full lifecycle and release smoke matrices advertise the expected worker
+size as `doks_node_size`. The credentialed workflow can select one region for
+the entire matrix and pass its slug in `OPSD_DOKS_REGION`. The scenario checks
+the generated manifest against the selected region and worker size before
+allocating networks or applying changes. A mismatch stops the run.
+
+Plan, GitOps and standalone runs without a selection keep the original
+`fra1` profile. A failed apply still follows the usual teardown and audit
+path. Region selection never starts another apply.
+
 ### Choosing a DOKS upgrade
 
 The full lifecycle uses the catalog to select the initial version and the
