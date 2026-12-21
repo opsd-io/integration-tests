@@ -38,6 +38,7 @@ scenario_generation:
               private:
                 enabled: false
     metadata:
+      doks_node_size: s-2vcpu-4gb
       version_upgrade:
         kubernetes: true
         databases: [mysql, postgres, valkey]

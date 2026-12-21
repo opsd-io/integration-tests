@@ -22,6 +22,7 @@ scenario_generation:
     base_modules: [vpc, project, kubernetes]
     required_modules: [vpc, project, kubernetes]
     metadata:
+      doks_node_size: s-2vcpu-4gb
       release_smoke: true
       version_upgrade:
         kubernetes: false

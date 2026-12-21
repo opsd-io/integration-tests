@@ -51,7 +51,7 @@ entries = cli_refs.flat_map do |cli_ref|
   module_refs.flat_map do |modules_ref|
     scenarios.flat_map do |scenario|
       Array(scenario["iac_tools"] || tools).map do |iac_tool|
-        {
+        entry = {
           "provider" => provider,
           "cli_ref" => cli_ref,
           "modules_ref" => modules_ref,
@@ -63,6 +63,9 @@ entries = cli_refs.flat_map do |cli_ref|
                                           immutable_ref("opsd-io/modules-kubernetes", scenario.fetch("kubernetes_modules_ref"))
                                         end
         }
+        size = scenario.dig("metadata", "doks_node_size")
+        entry["doks_node_size"] = size if execution_mode == "apply" && !private_gitops && size
+        entry
       end
     end
   end
