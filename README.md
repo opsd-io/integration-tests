@@ -1,19 +1,48 @@
+<a href="https://opsd.io/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://opsd.io/logo_white.svg">
+    <img src="https://opsd.io/logo_dark.svg" alt="OPSd" width="136" height="44">
+  </picture>
+</a>
+
 # OPSd integration tests
 
-This repository is the single public source of OPSd provider scenarios and the
-runner used to execute them.
+Test changes to the CLI and provider modules against the same
+[scenario definitions](ci/public-compatibility.yaml) that CI uses.
 
-The same scenarios can run in two modes:
+## Run a local check
 
-- `plan` validates generated Terraform or OpenTofu without cloud credentials;
-- `apply` provisions a real environment, runs the scenario stages, and destroys
-  the environment afterwards.
+Use the Ruby version in [`.ruby-version`](.ruby-version), Git and a
+[CLI checkout](https://github.com/opsd-io/opsd-cli) at `../opsd-cli`.
+Run this from the integration-tests root with access to the public
+module repositories. No cloud credentials are required.
 
-Workflow repositories provide the execution environment. This repository keeps
-the scenario definitions and test logic so public and credentialed runs do not
-drift apart.
+```bash
+OPSD_CLI_ROOT=../opsd-cli \
+OPSD_EXECUTION_MODE=plan \
+OPSD_PUBLIC_SCENARIO=digitalocean-gateway-public \
+OPSD_PUBLIC_MODULES_REF=v0.3.0 \
+OPSD_PUBLIC_IAC_TOOL=render-only \
+ruby scripts/run_scenario.rb
+```
 
-The DigitalOcean integration suite uses one lifecycle scenario. It creates the
+Look for `Scenario passed: digitalocean-gateway-public`. This checks
+generated files. It does not create a gateway or check live traffic.
+
+## Select a scenario
+
+Check `execution_modes` and `iac_tools` together before running a scenario.
+
+| Mode | What runs |
+| --- | --- |
+| `plan` with `render-only` | Checks generated resources without running an infrastructure engine. Some scenarios support only this combination. |
+| `plan` with Terraform or OpenTofu | Validates and plans supported scenarios without cloud credentials. |
+| `apply` | Creates billable infrastructure, exercises the scenario and runs teardown. Verify the cleanup report. |
+
+The [monitoring persistence](#monitoring-persistence) scenario requires
+the private GitOps profile.
+
+The full DigitalOcean lifecycle scenario creates the
 Kubernetes foundation, applies incremental changes for supported components,
 removes a component again, verifies the final plan, and destroys the
 environment. Each IaC tool gets its own state file and executes the complete
