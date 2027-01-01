@@ -326,6 +326,19 @@ class DigitalOceanDatabaseVisibilityTest < Minitest::Test
     end
   end
 
+  def test_changed_database_user_name_is_not_treated_as_the_same_resource
+    with_created_resources(database: [200], user: [200]) do
+      original = @state.read
+      @state.write(original.sub("app/user", "different-user"))
+
+      assert_raises(OPSd::LifecyclePlan::MissingResources) { run_stage(@missing) }
+      assert_equal [DB_API, USER_API], @http.paths
+      assert_empty @delays
+      assert_empty @applied
+      refute_predicate @saved, :exist?
+    end
+  end
+
   def test_unrelated_drift_or_unsafe_change_blocks_retry
     with_created_resources(database: [], user: []) do
       other = resource("module.other.cluster", "digitalocean_database_cluster", "delete")
